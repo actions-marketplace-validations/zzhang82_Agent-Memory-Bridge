@@ -1,0 +1,176 @@
+{
+  "benchmark": "locomo-evidence-retrieval",
+  "generated_at": "2026-12-19T03:55:45+00:00",
+  "dataset": {
+    "source": "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json",
+    "sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+    "conversations": 10,
+    "turns": 5882,
+    "scored_questions": 1536,
+    "categories": {
+      "1": "multi-hop",
+      "2": "temporal",
+      "3": "open-domain",
+      "4": "single-hop"
+    }
+  },
+  "config": {
+    "amb_version": "0.42.0",
+    "retrieval_mode": "lexical (default, no embeddings), FTS5 with Porter stemming",
+    "memory_per_turn": "content = 'speaker: text', title = 'date \u00b7 speaker'",
+    "k": [
+      1,
+      5,
+      10
+    ],
+    "baselines": {
+      "bm25": "Okapi BM25, k1=1.5, b=0.75, no stemming, same text",
+      "fts5_porter": "SQLite FTS5 bm25 with the Porter stemmer, all question words OR-ed"
+    },
+    "llm": "none"
+  },
+  "results": {
+    "amb": {
+      "all": {
+        "questions": 1536,
+        "recall@1": 0.3599,
+        "hit@1": 0.403,
+        "recall@5": 0.5622,
+        "hit@5": 0.6276,
+        "recall@10": 0.6454,
+        "hit@10": 0.7122
+      },
+      "temporal": {
+        "questions": 321,
+        "recall@1": 0.4647,
+        "hit@1": 0.4922,
+        "recall@5": 0.6783,
+        "hit@5": 0.7103,
+        "recall@10": 0.7443,
+        "hit@10": 0.7726
+      },
+      "open-domain": {
+        "questions": 92,
+        "recall@1": 0.1096,
+        "hit@1": 0.1522,
+        "recall@5": 0.24,
+        "hit@5": 0.337,
+        "recall@10": 0.3063,
+        "hit@10": 0.413
+      },
+      "multi-hop": {
+        "questions": 282,
+        "recall@1": 0.0988,
+        "hit@1": 0.2553,
+        "recall@5": 0.283,
+        "hit@5": 0.5319,
+        "recall@10": 0.3774,
+        "hit@10": 0.6348
+      },
+      "single-hop": {
+        "questions": 841,
+        "recall@1": 0.4348,
+        "hit@1": 0.4459,
+        "recall@5": 0.6467,
+        "hit@5": 0.6599,
+        "recall@10": 0.7346,
+        "hit@10": 0.7479
+      }
+    },
+    "bm25": {
+      "all": {
+        "questions": 1536,
+        "recall@1": 0.2572,
+        "hit@1": 0.2839,
+        "recall@5": 0.4609,
+        "hit@5": 0.5111,
+        "recall@10": 0.5387,
+        "hit@10": 0.5951
+      },
+      "temporal": {
+        "questions": 321,
+        "recall@1": 0.2983,
+        "hit@1": 0.3178,
+        "recall@5": 0.5532,
+        "hit@5": 0.5857,
+        "recall@10": 0.6249,
+        "hit@10": 0.6573
+      },
+      "open-domain": {
+        "questions": 92,
+        "recall@1": 0.0788,
+        "hit@1": 0.1304,
+        "recall@5": 0.1773,
+        "hit@5": 0.2609,
+        "recall@10": 0.2739,
+        "hit@10": 0.3696
+      },
+      "multi-hop": {
+        "questions": 282,
+        "recall@1": 0.044,
+        "hit@1": 0.1241,
+        "recall@5": 0.1391,
+        "hit@5": 0.3085,
+        "recall@10": 0.2176,
+        "hit@10": 0.422
+      },
+      "single-hop": {
+        "questions": 841,
+        "recall@1": 0.3325,
+        "hit@1": 0.3413,
+        "recall@5": 0.5646,
+        "hit@5": 0.5779,
+        "recall@10": 0.6425,
+        "hit@10": 0.654
+      }
+    },
+    "fts5_porter": {
+      "all": {
+        "questions": 1536,
+        "recall@1": 0.2849,
+        "hit@1": 0.3151,
+        "recall@5": 0.4915,
+        "hit@5": 0.5495,
+        "recall@10": 0.5703,
+        "hit@10": 0.64
+      },
+      "temporal": {
+        "questions": 321,
+        "recall@1": 0.3606,
+        "hit@1": 0.3801,
+        "recall@5": 0.6067,
+        "hit@5": 0.6417,
+        "recall@10": 0.6768,
+        "hit@10": 0.7165
+      },
+      "open-domain": {
+        "questions": 92,
+        "recall@1": 0.077,
+        "hit@1": 0.1196,
+        "recall@5": 0.2262,
+        "hit@5": 0.3152,
+        "recall@10": 0.2691,
+        "hit@10": 0.3696
+      },
+      "multi-hop": {
+        "questions": 282,
+        "recall@1": 0.0553,
+        "hit@1": 0.1525,
+        "recall@5": 0.1897,
+        "hit@5": 0.3936,
+        "recall@10": 0.2826,
+        "hit@10": 0.539
+      },
+      "single-hop": {
+        "questions": 841,
+        "recall@1": 0.3557,
+        "hit@1": 0.3662,
+        "recall@5": 0.5777,
+        "hit@5": 0.5922,
+        "recall@10": 0.6591,
+        "hit@10": 0.6742
+      }
+    }
+  },
+  "seconds": 55.5
+}

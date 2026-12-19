@@ -31,6 +31,14 @@
 
 Cursor、Codex 和其他客户端：见[快速上手](#快速上手)。
 
+**或者先检查你已有的规则。** 不用任何设置，只读文件：
+
+```bash
+uvx agent-memory-bridge scan
+```
+
+它读取 `CLAUDE.md`、`AGENTS.md`、`GEMINI.md`、Cursor 和 Copilot 的规则文件，列出指向已经不存在的文件或目录的规则、和 lockfile 对不上的包管理器命令、没有定义的脚本和 make 目标，以及两个文件里数值不一致的同一条规则，每条都带 `文件:行号`。我们在 12 个开源 AI 项目上跑过，在其中 4 个里找到 16 条过时的规则，每条都人工核对过。详见 [Scan your agent rules](docs/SCAN.md)。
+
 ## 现在就能做到的
 
 下面每一项在当前版本里都能用：
@@ -40,6 +48,13 @@ Cursor、Codex 和其他客户端：见[快速上手](#快速上手)。
 - **每个工具读同一份日志。** Claude Code、Cursor、Codex、Cline、VS Code 和 OpenCode 读同一个本地 SQLite 存储。默认的本地设置下，数据不离开你的机器。
 - **检查你的 PR。** PR 新增了某条决策禁止的文件时，GitHub Action 会留言，并引用那条决策的理由。
 - **从你已经写好的规则开始。** `decisions import` 把 `CLAUDE.md`、`AGENTS.md` 和 ADR 里的规则变成决策。
+
+## 基准测试
+
+- **决策改了之后：** 24 条各改过一次的项目决策（48 个问题）上，AMB 有 83% 的问题在前 3 条里给出当前决策，而且从来没有返回过已被取代的旧决策。用同样的检索、但把每个版本都存下来（只增不改的记忆就是这样），有 79% 的问题在前 3 条里出现了旧决策。
+- **检索质量：** 在公开基准 [LoCoMo](https://github.com/snap-research/locomo)（10 段长对话、1,536 个问题）上，AMB 默认的检索有 71% 的问题能在前 10 条结果里找到包含答案的那句对话。同样的文本用普通 BM25 是 60%。
+
+两项都不用 LLM，也不用向量，各一条命令就能复跑。完整表格、方法和测不到的地方见 [Benchmarks](docs/BENCHMARKS.md)。
 
 ## 为什么不直接用 CLAUDE.md？
 
@@ -163,7 +178,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: zzhang82/Agent-Memory-Bridge@v0.42.0
+      - uses: zzhang82/Agent-Memory-Bridge@v0.43.0
 ```
 
 推送前运行 `agent-memory-bridge decisions check --base origin/main`，会打印同样的报告。匹配规则和选项见 [决策检查](docs/DECISION-CHECK.md)。
@@ -199,13 +214,13 @@ AMB 只存你说过的话和复现过的坑，每条都带来源。agent 不存�
 
 AMB 需要 **Python 3.11+** 和 Git。
 
-当前包/源码版本：`0.42.0`。
+当前包/源码版本：`0.43.0`。
 
 不用 uv 的话，装进一个虚拟环境，再让客户端指向它：
 
 ```bash
 python3 -m venv .amb-venv
-.amb-venv/bin/python -m pip install agent-memory-bridge==0.42.0
+.amb-venv/bin/python -m pip install agent-memory-bridge==0.43.0
 .amb-venv/bin/python -m agent_mem_bridge project init . --yes
 .amb-venv/bin/python -m agent_mem_bridge doctor
 ```
@@ -393,7 +408,7 @@ AMB 暴露 **13 个公开 MCP 工具**：
 
 ## 当前成熟度
 
-当前包/源码版本是 `0.42.0`。schema 仍为 v12。公开 MCP 接口默认 13 个工具，打开运行记录后是 17 个。没有自动学习。`project init` 是首选的首次项目路径。默认 Explore 是覆盖现有仓库派生上下文与受治理项目知识的 Human-first 视图。当前证据与非声明位于[生产状态](docs/PRODUCTION-STATUS.md)，已发布工件位于 [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases)。
+当前包/源码版本是 `0.43.0`。schema 仍为 v12。公开 MCP 接口默认 13 个工具，打开运行记录后是 17 个。没有自动学习。`project init` 是首选的首次项目路径。默认 Explore 是覆盖现有仓库派生上下文与受治理项目知识的 Human-first 视图。当前证据与非声明位于[生产状态](docs/PRODUCTION-STATUS.md)，已发布工件位于 [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases)。
 
 ## 参与贡献
 

@@ -31,6 +31,29 @@
 
 Cursor, Codex and other clients: [Quickstart](#quickstart).
 
+**Or check the rules you already have.** No setup; it only reads files:
+
+```bash
+uvx agent-memory-bridge scan
+```
+
+```text
+Scanned 4 rule files: 3 findings.
+
+Points to a file or folder that does not exist (1)
+  CLAUDE.md:12  `src/runtime/` does not exist in the repository.
+      closest match: src/core/runtime/
+
+Names a package manager the project does not use (1)
+  AGENTS.md:31  Says `npm`, but the project is locked with pnpm (`pnpm-lock.yaml`).
+
+Runs a make target that is not defined (1)
+  AGENTS.md:40  `make test-py-3.9` is not a target in `Makefile`.
+      closest match: test-py-3.12
+```
+
+It reads `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, Cursor and Copilot rules. On 12 open-source AI projects it found 16 outdated rules in 4 of them, and we checked each one by hand. See [Scan your agent rules](docs/SCAN.md).
+
 ## What it does today
 
 Each of these works in the current release:
@@ -41,13 +64,20 @@ Each of these works in the current release:
 - **It checks your pull requests.** The GitHub Action comments when a pull request adds a file that a decision forbids, and it quotes the reason.
 - **It starts from what you already wrote.** `decisions import` turns the rules in your `CLAUDE.md`, `AGENTS.md`, and ADRs into decisions.
 
+## Benchmarks
+
+- **Changed decisions:** on 24 project decisions that each changed once (48 questions), AMB returned the current decision in its top 3 for 83% of questions and never returned a replaced one. With the same search, storing every version, as add-only memory does, put a replaced decision in the top 3 for 79% of questions.
+- **Search quality:** on [LoCoMo](https://github.com/snap-research/locomo), a public benchmark of 10 long conversations and 1,536 questions, AMB's default search puts the turn that answers the question in its top 10 for 71% of questions. Plain BM25 over the same text does it for 60%.
+
+Both run with no LLM and no embeddings, and one command reruns each. See [Benchmarks](docs/BENCHMARKS.md) for the full tables, the method and what they do not measure.
+
 ## Why not just CLAUDE.md?
 
 Keep `CLAUDE.md` for how to build and test. Decisions are different, because they change.
 
 When a decision changes, a rules file keeps the old line until you find it and delete it. The reason is rarely written down. Each tool reads its own file, and no one checks a pull request against it.
 
-AMB keeps decisions the way an [architecture decision record](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions) does. A reversed decision is marked superseded, stays in the history, and is no longer returned as current. Your agent reads the log in every tool, and the GitHub Action reads it on every pull request. For a comparison with Claude Code auto memory, mem0, and claude-mem, see [How it compares](#how-it-compares).
+AMB keeps decisions the way an [architecture decision record](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions) does. A reversed decision is marked superseded, stays in the history, and is no longer returned as current. Your agent reads the log in every tool, and the GitHub Action reads it on every pull request. For a comparison with Claude Code auto memory, mem0, and claude-mem, see [How it compares](#how-it-compares). To run AMB next to Mem0 or another memory layer, see [Use AMB next to Mem0](docs/WITH-OTHER-MEMORY.md).
 
 ## See it in 60 seconds
 
@@ -163,7 +193,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: zzhang82/Agent-Memory-Bridge@v0.42.0
+      - uses: zzhang82/Agent-Memory-Bridge@v0.43.0
 ```
 
 Before you push, `agent-memory-bridge decisions check --base origin/main` prints the same report. Matching rules and options: [Decision check](docs/DECISION-CHECK.md).
@@ -199,13 +229,13 @@ Reading the Python source or raw MCP JSON? The [Plain-Words to Code Glossary](do
 
 AMB requires **Python 3.11+** and Git.
 
-Current package/source version: `0.42.0`.
+Current package/source version: `0.43.0`.
 
 Without uv, install into a virtual environment and point your client at it:
 
 ```bash
 python3 -m venv .amb-venv
-.amb-venv/bin/python -m pip install agent-memory-bridge==0.42.0
+.amb-venv/bin/python -m pip install agent-memory-bridge==0.43.0
 .amb-venv/bin/python -m agent_mem_bridge project init . --yes
 .amb-venv/bin/python -m agent_mem_bridge doctor
 ```
@@ -393,7 +423,7 @@ The local protocol cache contract is `300000/public` for discovery and `0/privat
 
 ## Current maturity
 
-Current package/source version is `0.42.0`. Schema remains v12. The public MCP surface is 13 tools by default, 17 with the opt-in run ledger. There is no automatic learning. `project init` is the preferred first-project path. Default Explore is a Human-first view over existing repository-derived context and governed project knowledge. Current evidence and non-claims live in [Production Status](docs/PRODUCTION-STATUS.md); published artifacts live in [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases).
+Current package/source version is `0.43.0`. Schema remains v12. The public MCP surface is 13 tools by default, 17 with the opt-in run ledger. There is no automatic learning. `project init` is the preferred first-project path. Default Explore is a Human-first view over existing repository-derived context and governed project knowledge. Current evidence and non-claims live in [Production Status](docs/PRODUCTION-STATUS.md); published artifacts live in [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases).
 
 ## Contributing
 

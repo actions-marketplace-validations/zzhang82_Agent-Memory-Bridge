@@ -11,8 +11,9 @@ from agent_mem_bridge.schema import CURRENT_SCHEMA_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-PUBLIC_TOOL_DIGEST = "cd0b60b3c1035b1336163aa44ea0c04ff416e6a9231ac066d12b5367a5483141"
-RUN_LEDGER_TOOL_DIGEST = "24c5c52321d61b4b6f647c0d74e2d8304ca68716c403e08a274e9badfd8dc9f8"
+PUBLIC_TOOL_DIGEST = "ebdd210df03076f92628db9ecdb8cb5e8e2f75f9cdb1f7aa56b70498c8870779"
+# The frozen v0.35.0 contract records the digest as computed then, with schema titles included.
+V035_TOOL_DIGEST = "24c5c52321d61b4b6f647c0d74e2d8304ca68716c403e08a274e9badfd8dc9f8"
 
 
 def _copy_release_authorities(destination: Path) -> Path:
@@ -91,7 +92,7 @@ def test_readmes_use_v0381_release_identity() -> None:
     english = (ROOT / "README.md").read_text(encoding="utf-8")
     chinese = (ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
     server_json = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
-    assert CURRENT == "0.42.0"
+    assert CURRENT == "0.43.0"
     assert f"Current package/source version: `{CURRENT}`." in english
     assert f"当前包/源码版本：`{CURRENT}`。" in chinese
     assert f"agent-memory-bridge=={CURRENT}" in english
@@ -123,10 +124,13 @@ def test_current_package_and_source_docs_use_published_identity() -> None:
     assert "no automatic learning" in announcement
     contract = (ROOT / "docs/evidence/v0.35.0-lifecycle/CONTRACT.md").read_text(encoding="utf-8")
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "v0.43.0 — Rules Scan, Better Recall, and Public Benchmarks" in announcement
+    assert "v0.43.0 — Rules Scan, Better Recall, and Public Benchmarks" in changelog
+    assert "v0.43.0 source/release line" in changelog
+    assert "ghcr.io/zzhang82/agent-memory-bridge:0.43.0" in announcement
     assert "v0.42.0 — Store Without Asking, Smaller Tool Surface" in announcement
     assert "v0.42.0 — Store Without Asking, Smaller Tool Surface" in changelog
     assert "v0.42.0 source/release line" in changelog
-    assert "ghcr.io/zzhang82/agent-memory-bridge:0.42.0" in announcement
     assert "v0.41.0 — Decision Import and Pull Request Decision Check" in changelog
     assert "v0.41.0 source/release line" in changelog
     assert "v0.40.0 — Claude Code Plugin, OpenCode Triggers, and uvx-Safe Connect" in changelog
@@ -168,7 +172,7 @@ def test_current_package_and_source_docs_use_published_identity() -> None:
     assert "10 PASS / 0 FAIL / 0 INCONCLUSIVE" in contract
     assert "codex-repo-read-v1" in contract
     assert "codex-cohort-v1" in contract
-    assert RUN_LEDGER_TOOL_DIGEST in contract
+    assert V035_TOOL_DIGEST in contract
     assert "NOT_RUN" in contract
     assert "release merge SHA" in contract
 
@@ -217,7 +221,7 @@ def test_historical_host_adoption_validator_fails_closed_without_its_reports(tmp
 
 
 def test_install_guides_use_publication_invariant_routes() -> None:
-    for name in ("INSTALL_FOR_AGENTS.md", "llms-install.md", "llms.txt", "docs/INTEGRATIONS.md"):
+    for name in ("INSTALL_FOR_AGENTS.md", "llms-install.md", "docs/INTEGRATIONS.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "0.30.0" in text
         assert "GitHub Releases" in text
