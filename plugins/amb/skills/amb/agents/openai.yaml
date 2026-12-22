@@ -1,0 +1,4 @@
+interface:
+  display_name: "AMB project decisions"
+  short_description: "Recall, store and replace a project's decisions"
+  default_prompt: "Use $amb to recall this project's current decisions before you start."

@@ -127,7 +127,7 @@ Old rule returned: no
 
 ### 1. 把服务器加进你的 agent
 
-Claude Code 装插件。插件包含服务器，以及提醒 agent 什么时候去查的 hook。
+Claude Code 装插件。插件包含服务器、提醒 agent 什么时候去查的 hook，以及 `amb` 技能。
 
 ```text
 /plugin marketplace add zzhang82/Agent-Memory-Bridge
@@ -158,13 +158,13 @@ args = ["agent-memory-bridge", "serve"]
 
 ### 2. 告诉 agent 什么时候用它
 
-装了 Claude Code 插件的话，跳过这一步，插件的 hook 会做这件事。
+装了 Claude Code 插件的话，跳过这一步，插件的 hook 和技能会做这件事。
 
 单独一个 MCP 服务器只是多了几个工具。把下面这段规则贴进 `CLAUDE.md`、`AGENTS.md` 或 Cursor 规则，agent 才会去查：
 
 ```markdown
 ## Project decisions (Agent Memory Bridge)
-- Before starting a task, call `recall` with namespace `project:<this repo's folder name>` and the task as the query. Follow current decisions. Each one includes its reason.
+- Before starting a task, call `recall` with namespace `project:<this repo's folder name>` (lowercase, with hyphens; in a Git worktree, the main checkout's folder) and the task as the query. Follow current decisions. Each one includes its reason.
 - When I state a decision ("from now on X, because Y"), `recall` the topic first. If nothing conflicts, `store` it right away as `record_type: decision`, `claim: ...`, `reason: ...` with my words as the source. Don't ask. If it is about specific files, add `applies_to: <path globs>` or `forbids: <path globs>`.
 - If it replaces or contradicts a current decision, ask me once, then call `revise` on the old record instead of storing a second one.
 - After a `store` or `revise`, tell me in one line what you saved or replaced.
@@ -172,6 +172,12 @@ args = ["agent-memory-bridge", "serve"]
 ```
 
 想把提醒放进 hook 而不是规则文件，运行 `triggers install <client>`，见[进阶用法](#进阶用法)。
+
+想让 agent 掌握完整做法，再装上 `amb` 技能。Claude Code、Codex、Cursor 和其他能加载技能的 agent 都能用：
+
+```bash
+npx skills add zzhang82/Agent-Memory-Bridge --skill amb
+```
 
 ### 3. 试一下
 
@@ -204,7 +210,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: zzhang82/Agent-Memory-Bridge@v0.43.0
+      - uses: zzhang82/Agent-Memory-Bridge@v0.44.0
 ```
 
 推送之前，运行 `agent-memory-bridge decisions check --base origin/main` 能看到同样的报告。匹配规则和选项见 [Decision check](docs/DECISION-CHECK.md)（英文）。
@@ -239,13 +245,13 @@ AMB 只存你说过的话，以及复现过的坑，每条都带来源。agent �
 
 AMB 需要 **Python 3.11+** 和 Git。
 
-当前包/源码版本：`0.43.0`。
+当前包/源码版本：`0.44.0`。
 
 不用 uv 的话，装进虚拟环境，再把客户端指向它：
 
 ```bash
 python3 -m venv .amb-venv
-.amb-venv/bin/python -m pip install agent-memory-bridge==0.43.0
+.amb-venv/bin/python -m pip install agent-memory-bridge==0.44.0
 .amb-venv/bin/python -m agent_mem_bridge project init . --yes
 .amb-venv/bin/python -m agent_mem_bridge doctor
 ```
@@ -297,11 +303,11 @@ reason: Broken main blocked two releases this month.
 
 如果你在 `~/.codex/mem-bridge` 有旧的存储，v0.36 及之后不会自动打开它。把 `AGENT_MEMORY_BRIDGE_HOME` 设成那个目录，或者把它复制到 `~/.local/share/agent-memory-bridge`。步骤见[配置指南](docs/CONFIGURATION.md)（英文）。
 
-[Agent-Memory-Skills](https://github.com/zzhang82/Agent-Memory-Skills) 里有可选的配套技能，帮 agent 找到并用好 AMB：
+两个技能放在 [plugins/amb/skills](plugins/amb/skills)，版本号跟包一致。`amb` 是日常用法，`amb-connect` 管安装、连接和排障。Claude Code 插件已经包含这两个技能。其他 agent 这样装：
 
 ```bash
-npx skills add zzhang82/Agent-Memory-Skills --skill amb
-npx skills add zzhang82/Agent-Memory-Skills --skill amb-connect
+npx skills add zzhang82/Agent-Memory-Bridge --skill amb
+npx skills add zzhang82/Agent-Memory-Bridge --skill amb-connect
 ```
 
 想看 AMB 知道什么、某条记录为什么被召回，运行只读视图：
@@ -347,7 +353,7 @@ AMB 提供 **13 个公开 MCP 工具**：
 
 ## 当前状态
 
-版本 `0.43.0`，数据库 schema v12。AMB 没有自动学习，只存你或你的 agent 让它存的东西。当前的证据和已知限制见[生产状态](docs/PRODUCTION-STATUS.md)（英文）。发布的版本在 [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases)。
+版本 `0.44.0`，数据库 schema v12。AMB 没有自动学习，只存你或你的 agent 让它存的东西。当前的证据和已知限制见[生产状态](docs/PRODUCTION-STATUS.md)（英文）。发布的版本在 [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases)。
 
 | 文档 | 内容 |
 |---|---|

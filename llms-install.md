@@ -4,10 +4,10 @@ Use this file when an agent is installing Agent Memory Bridge for a human from
 the public project. The normal release install path is PyPI; an exact source
 checkout remains the development and audit path.
 
-> **Recommended Agent Setup**: Use the official companion skills from [Agent-Memory-Skills](https://github.com/zzhang82/Agent-Memory-Skills):
-> - **`amb-connect`**: Discovers host capabilities, configures stdio / Streamable HTTP MCP, sets tool profiles, and verifies connection.
-> - **`amb`**: Everyday memory recall, decision storage, revision, and metadata annotation.
-> Install via `npx skills add zzhang82/Agent-Memory-Skills --skill amb` (and `--skill amb-connect`) or read them directly at [Agent-Memory-Skills](https://github.com/zzhang82/Agent-Memory-Skills).
+> **Recommended Agent Setup**: AMB ships two skills in [`plugins/amb/skills`](plugins/amb/skills), versioned with the package:
+> - **`amb-connect`**: installs and connects AMB, sets tool profiles and reminders, and checks the connection.
+> - **`amb`**: the everyday procedure: when to recall, how to store a stated decision, and how to replace it with `revise`.
+> The Claude Code plugin includes both. For other agents, run `npx skills add zzhang82/Agent-Memory-Bridge --skill amb-connect` (and `--skill amb`).
 
 ## Requirements
 
@@ -42,10 +42,10 @@ Treat the printed value as local configuration data. Do not commit it to this
 repository or include it in an issue report. In a POSIX shell, shell-quote the
 path when needed. In Windows PowerShell, invoke it as `& "<venv-python>"`.
 
-Current package/source version is `0.43.0`. Install the release package with:
+Current package/source version is `0.44.0`. Install the release package with:
 
 ```text
-<venv-python> -m pip install agent-memory-bridge==0.43.0
+<venv-python> -m pip install agent-memory-bridge==0.44.0
 <venv-python> -m agent_mem_bridge doctor
 <venv-python> -m agent_mem_bridge verify
 ```
@@ -98,11 +98,11 @@ Every client that should share project memory must use the same user-chosen
 persistent `AGENT_MEMORY_BRIDGE_HOME`. An optional bridge `config.toml` is not
 required for this baseline. If no such file exists, `doctor` may warn and the baseline server can
 still run. Restart or reload the client, then use its own MCP status/tool view
-to confirm the server connects and exposes the documented 17-tool public
-surface. That client registration check is the gate that proves the config was
+to confirm the server connects and exposes its 13 public tools (17 with
+`AGENT_MEMORY_BRIDGE_RUN_LEDGER=1`). That client registration check is the gate that proves the config was
 loaded.
 
-The historical `v0.27.0` release-install route exposed `17` public MCP tools at client registration. The current source/package line is `0.43.0`; for live release availability, consult GitHub Releases.
+The historical `v0.27.0` release-install route exposed `17` public MCP tools at client registration. The current source/package line is `0.44.0`; for live release availability, consult GitHub Releases.
 
 ## Optional `uvx` Shortcut
 
@@ -152,7 +152,7 @@ retrieval subject, and caller-declared client or session labels cannot create
 additional votes. Feedback remains shadow-only: it does not mutate memories,
 indexes, recall results, or ranking behavior.
 
-For explicit episode evidence in the current `0.43.0` source, use
+For explicit episode evidence in the current `0.44.0` source, use
 `begin_run(...)` to obtain server-minted run/work-item handles, then use
 `record_run_event(...)`, `get_run(...)`, and `complete_run(...)`. These calls
 create durable run, event, and outcome authority. Schema v12 retains

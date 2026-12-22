@@ -5,10 +5,10 @@ Memory Bridge into an MCP-compatible client. The normal release install path is
 PyPI; an exact source checkout remains the publication-independent evaluation
 and development path.
 
-> **Recommended Agent Route**: Rather than following manual client configuration scripts, install the official companion skills from [Agent-Memory-Skills](https://github.com/zzhang82/Agent-Memory-Skills):
-> - **`amb-connect`**: Discovers host capabilities, configures stdio or Streamable HTTP MCP, sets tool profiles, and verifies the connection.
-> - **`amb`**: Everyday memory recall, decision storage, revision, and metadata annotation.
-> Install via `npx skills add zzhang82/Agent-Memory-Skills --skill amb` (and `--skill amb-connect`) or read them directly at [Agent-Memory-Skills](https://github.com/zzhang82/Agent-Memory-Skills).
+> **Recommended Agent Route**: AMB ships two skills in [`plugins/amb/skills`](plugins/amb/skills), versioned with the package:
+> - **`amb-connect`**: installs and connects AMB, sets tool profiles and reminders, and checks the connection.
+> - **`amb`**: the everyday procedure: when to recall, how to store a stated decision, and how to replace it with `revise`.
+> The Claude Code plugin includes both. For other agents, run `npx skills add zzhang82/Agent-Memory-Bridge --skill amb-connect` (and `--skill amb`).
 
 Use it as an agent-readable setup protocol. Do not treat it as a runtime,
 watcher, scheduler, or hosted service.
@@ -20,7 +20,7 @@ For the shortest manual procedure, start with [`llms-install.md`](llms-install.m
 Agent Memory Bridge is a local-first stdio MCP server for reusable engineering
 memory and lightweight coordination.
 
-Current package/source version is `0.43.0`. The current source exposes 13 public MCP tools by default (17 with `AGENT_MEMORY_BRIDGE_RUN_LEDGER=1`) and includes the read-only Knowledge Explorer CLI. The pinned `v0.27.0` release is a historical published baseline that exposes all 17:
+Current package/source version is `0.44.0`. The current source exposes 13 public MCP tools by default (17 with `AGENT_MEMORY_BRIDGE_RUN_LEDGER=1`) and includes the read-only Knowledge Explorer CLI. The pinned `v0.27.0` release is a historical published baseline that exposes all 17:
 
 - `store`, `recall`, `browse`, `stats`, `export`
 - `forget`, `feedback`, `promote`, `annotate`, `revise`
@@ -29,8 +29,8 @@ Current package/source version is `0.43.0`. The current source exposes 13 public
 
 The historical `v0.27.0` release-install route exposed `17` public MCP tools at client registration. Its historical archive URL was `https://github.com/zzhang82/Agent-Memory-Bridge/archive/refs/tags/v0.27.0.zip`.
 
-The current source/package line is `0.43.0`. Install the release package with
-`<venv-python> -m pip install agent-memory-bridge==0.43.0`. Use a source checkout
+The current source/package line is `0.44.0`. Install the release package with
+`<venv-python> -m pip install agent-memory-bridge==0.44.0`. Use a source checkout
 with `<venv-python> -m pip install -e .` when evaluating an exact checkout.
 Published source releases and pinned archives are listed in [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases); the published v0.30.0 source archive remains `https://github.com/zzhang82/Agent-Memory-Bridge/archive/refs/tags/v0.30.0.zip`.
 
@@ -43,7 +43,7 @@ current effective vote per receipt-bound subject. It remains shadow-only and
 does not change memory records, recall results, or ranking behavior.
 
 Run tools create explicit server-minted handles and append bounded episode
-evidence. The current 0.43.0 source/package line uses schema v12 with the implemented Knowledge Explorer over existing governed-v2
+evidence. The current 0.44.0 source/package line uses schema v12 with the implemented Knowledge Explorer over existing governed-v2
 episode authority plus an internal exact-key Dynamic State lane. Dynamic State
 uses typed status/owner/restore commands, version/database-epoch guards,
 lifecycle idempotency, immutable mutation/request-outcome history, and a
@@ -77,7 +77,7 @@ persistent `AGENT_MEMORY_BRIDGE_HOME`.
    ```
 
 3. Derive the venv interpreter as described in `llms-install.md`, then install
-   the current release with `<venv-python> -m pip install agent-memory-bridge==0.43.0`.
+   the current release with `<venv-python> -m pip install agent-memory-bridge==0.44.0`.
    For an exact source checkout, use `<venv-python> -m pip install -e .`.
    The published v0.30.0 source archive remains
    `https://github.com/zzhang82/Agent-Memory-Bridge/archive/refs/tags/v0.30.0.zip`.
@@ -111,7 +111,8 @@ persistent `AGENT_MEMORY_BRIDGE_HOME`.
    AMB stdio runtime. Neither proves the client loaded its config.
 7. If the client already has a running MCP server process, ask the human to
    restart that client, then use its MCP status/tool view to confirm the server
-   registration and its 17-tool public surface.
+   registration and its 13 public tools (17 with
+   `AGENT_MEMORY_BRIDGE_RUN_LEDGER=1`).
 
 An optional bridge `config.toml` is not required for this baseline. If its
 default path has no file, `doctor` may warn and the baseline server can still

@@ -127,7 +127,7 @@ You need [uv](https://docs.astral.sh/uv/). For other ways to install, see [Going
 
 ### 1. Add the server to your agent
 
-For Claude Code, install the plugin. It adds the server and hooks that remind the agent when to check.
+For Claude Code, install the plugin. It adds the server, hooks that remind the agent when to check, and the `amb` skill.
 
 ```text
 /plugin marketplace add zzhang82/Agent-Memory-Bridge
@@ -158,13 +158,13 @@ For more clients, remote setups and the exact command shape, see [Integrations](
 
 ### 2. Tell the agent when to use it
 
-If you installed the Claude Code plugin, skip this step. The plugin hooks do it.
+If you installed the Claude Code plugin, skip this step. The plugin hooks and skill do it.
 
 An MCP server on its own only adds tools. Paste these rules into `CLAUDE.md`, `AGENTS.md` or your Cursor rules so that the agent checks:
 
 ```markdown
 ## Project decisions (Agent Memory Bridge)
-- Before starting a task, call `recall` with namespace `project:<this repo's folder name>` and the task as the query. Follow current decisions. Each one includes its reason.
+- Before starting a task, call `recall` with namespace `project:<this repo's folder name>` (lowercase, with hyphens; in a Git worktree, the main checkout's folder) and the task as the query. Follow current decisions. Each one includes its reason.
 - When I state a decision ("from now on X, because Y"), `recall` the topic first. If nothing conflicts, `store` it right away as `record_type: decision`, `claim: ...`, `reason: ...` with my words as the source. Don't ask. If it is about specific files, add `applies_to: <path globs>` or `forbids: <path globs>`.
 - If it replaces or contradicts a current decision, ask me once, then call `revise` on the old record instead of storing a second one.
 - After a `store` or `revise`, tell me in one line what you saved or replaced.
@@ -172,6 +172,12 @@ An MCP server on its own only adds tools. Paste these rules into `CLAUDE.md`, `A
 ```
 
 To put the reminder in hooks instead of a rules file, run `triggers install <client>`. See [Going further](#going-further).
+
+For the full procedure, also give the agent the `amb` skill. It works in Claude Code, Codex, Cursor and other agents that load skills:
+
+```bash
+npx skills add zzhang82/Agent-Memory-Bridge --skill amb
+```
 
 ### 3. Try it
 
@@ -204,7 +210,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: zzhang82/Agent-Memory-Bridge@v0.43.0
+      - uses: zzhang82/Agent-Memory-Bridge@v0.44.0
 ```
 
 Before you push, run `agent-memory-bridge decisions check --base origin/main` to print the same report. For matching rules and options, see [Decision check](docs/DECISION-CHECK.md).
@@ -239,13 +245,13 @@ The [glossary](docs/GLOSSARY.md) maps these names to the code and MCP terms, suc
 
 AMB requires **Python 3.11+** and Git.
 
-Current package/source version: `0.43.0`.
+Current package/source version: `0.44.0`.
 
 Without uv, install into a virtual environment and point your client at it:
 
 ```bash
 python3 -m venv .amb-venv
-.amb-venv/bin/python -m pip install agent-memory-bridge==0.43.0
+.amb-venv/bin/python -m pip install agent-memory-bridge==0.44.0
 .amb-venv/bin/python -m agent_mem_bridge project init . --yes
 .amb-venv/bin/python -m agent_mem_bridge doctor
 ```
@@ -297,11 +303,11 @@ Install trigger reminders and see which client supports which kind of hook:
 
 If you have an existing bridge at `~/.codex/mem-bridge`, v0.36 and later do not open it automatically. Set `AGENT_MEMORY_BRIDGE_HOME` to that folder, or copy it to `~/.local/share/agent-memory-bridge`. The [configuration guide](docs/CONFIGURATION.md) has the steps.
 
-Optional companion skills from [Agent-Memory-Skills](https://github.com/zzhang82/Agent-Memory-Skills) help the agent find and use AMB:
+Two skills ship in [plugins/amb/skills](plugins/amb/skills) and follow the same version as the package. `amb` is the everyday procedure. `amb-connect` covers installing, connecting and repairing. The Claude Code plugin includes both. For other agents:
 
 ```bash
-npx skills add zzhang82/Agent-Memory-Skills --skill amb
-npx skills add zzhang82/Agent-Memory-Skills --skill amb-connect
+npx skills add zzhang82/Agent-Memory-Bridge --skill amb
+npx skills add zzhang82/Agent-Memory-Bridge --skill amb-connect
 ```
 
 To see what AMB knows, and why a record surfaced, run the read-only views:
@@ -347,7 +353,7 @@ The protocol cache contract is `300000/public` for discovery and `0/private` for
 
 ## Current status
 
-Version `0.43.0`, database schema v12. AMB has no automatic learning: it stores only what you or your agent tell it to store. For current evidence and known limits, see [Production Status](docs/PRODUCTION-STATUS.md). Published builds are on [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases).
+Version `0.44.0`, database schema v12. AMB has no automatic learning: it stores only what you or your agent tell it to store. For current evidence and known limits, see [Production Status](docs/PRODUCTION-STATUS.md). Published builds are on [GitHub Releases](https://github.com/zzhang82/Agent-Memory-Bridge/releases).
 
 | Read | For |
 |---|---|

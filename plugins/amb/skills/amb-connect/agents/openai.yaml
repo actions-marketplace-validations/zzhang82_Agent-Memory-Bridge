@@ -1,0 +1,4 @@
+interface:
+  display_name: "AMB Connect"
+  short_description: "Install, connect and check Agent Memory Bridge"
+  default_prompt: "Use $amb-connect to connect Agent Memory Bridge to this agent and check it."
