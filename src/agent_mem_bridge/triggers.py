@@ -230,33 +230,33 @@ TRIGGER_CAPABILITY_MATRIX: dict[TriggerClient, dict[TriggerMoment, dict[str, str
     "opencode": {
         "session_start": {
             "support": "native_hook",
-            "host_event": "event (session.created) / experimental.chat.system.transform",
-            "output_field": "system[]",
+            "host_event": "chat.message (first message of a session) -> experimental.chat.messages.transform",
+            "output_field": "messages[].parts (synthetic text)",
         },
         "prompt_intent": {
             "support": "native_hook",
-            "host_event": "chat.message -> experimental.chat.system.transform",
-            "output_field": "system[]",
+            "host_event": "chat.message -> experimental.chat.messages.transform",
+            "output_field": "messages[].parts (synthetic text)",
         },
         "first_write": {
             "support": "native_hook",
-            "host_event": "tool.execute.before (edit|write|patch|multiedit|bash)",
-            "output_field": "system[] / tool.execute.after output",
+            "host_event": "tool.execute.before (edit|write|patch|multiedit|apply_patch|delete|bash)",
+            "output_field": "tool.execute.after output",
         },
         "repeated_failure": {
             "support": "native_hook",
-            "host_event": "tool.execute.after (2x failure counter)",
-            "output_field": "output / system[]",
+            "host_event": "tool.execute.after / experimental.chat.messages.transform (2x failure counter)",
+            "output_field": "output / tool error",
         },
         "subagent_handoff": {
             "support": "native_hook",
-            "host_event": "tool.execute.before (task)",
-            "output_field": "system[] / tool.execute.after output",
+            "host_event": "chat.message (subagent's own session) -> experimental.chat.messages.transform",
+            "output_field": "messages[].parts (synthetic text)",
         },
         "decision_stated": {
             "support": "native_hook",
-            "host_event": "chat.message -> experimental.chat.system.transform",
-            "output_field": "system[]",
+            "host_event": "chat.message -> experimental.chat.messages.transform",
+            "output_field": "messages[].parts (synthetic text)",
         },
     },
 }
@@ -294,7 +294,7 @@ _WRITE_TOOLS = frozenset(
     }
 )
 _SHELL_TOOLS = frozenset({"Bash", "Shell", "Terminal", "runInTerminal", "bash"})
-_SUBAGENT_TOOLS = frozenset({"Task", "Agent", "runSubagent", "task"})
+_SUBAGENT_TOOLS = frozenset({"Task", "Agent", "runSubagent"})
 _AMB_READ_OPS = ("recall", "browse", "stats")
 
 
@@ -948,19 +948,7 @@ def install_client_triggers(
     else:
         # normalized == "cline"
         block = render_managed_instruction_block(namespace)
-        targets = (
-            [
-                resolved_cwd / ".clinerules" / "amb-triggers.md",
-                resolved_cwd / ".cline" / "rules" / "amb-triggers.md",
-            ]
-            if scope == "project"
-            else [
-                resolved_home / "Documents" / "Cline" / "Rules" / "amb-triggers.md",
-                resolved_home / ".cline" / "rules" / "amb-triggers.md",
-                resolved_home / "Cline" / "Rules" / "amb-triggers.md",
-            ]
-        )
-        for target in targets:
+        for target in _cline_rule_paths(scope=scope, cwd=resolved_cwd, home=resolved_home):
             rendered = _upsert_managed_block(target, block)
             if not dry_run:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1161,12 +1149,14 @@ import {{ execFile }} from "node:child_process";
 const AMB_TRIGGER_HOOK_CMD = {cmd_str_json};
 const AMB_TRIGGER_HOOK_ARGV = {cmd_json};
 const HOOK_TIMEOUT_MS = 4000;
-const MAX_TRACKED_SESSIONS = 100;
+// The hook only acts on file writes, shell commands and AMB reads; every call costs a process start.
+const HOOKED_TOOLS = /^(edit|write|patch|multiedit|apply_patch|delete|bash)$|(recall|browse|stats)$/;
+const STOPPED_BY_USER = /rejected permission|specified a rule which prevents|execution aborted/i;
 
+// Synthetic parts hold file contents and agent notes, not the user's words.
 function extractPromptText(parts) {{
-  if (!Array.isArray(parts)) return "";
   return parts
-    .filter((p) => p && p.type === "text" && typeof p.text === "string")
+    .filter((p) => p?.type === "text" && !p.synthetic && typeof p.text === "string")
     .map((p) => p.text)
     .join("\\n")
     .trim();
@@ -1183,10 +1173,6 @@ function isToolFailure(output) {{
 
 function runTriggerHook(payload) {{
   return new Promise((resolve) => {{
-    if (!Array.isArray(AMB_TRIGGER_HOOK_ARGV) || AMB_TRIGGER_HOOK_ARGV.length === 0) {{
-      resolve("");
-      return;
-    }}
     const [bin, ...args] = AMB_TRIGGER_HOOK_ARGV;
     const child = execFile(
       bin,
@@ -1206,121 +1192,101 @@ function runTriggerHook(payload) {{
         }}
       }},
     );
-    try {{
-      child.stdin?.end(JSON.stringify(payload));
-    }} catch {{
-      resolve("");
-    }}
+    // Without a listener, a hook that exits before it reads stdin would crash OpenCode.
+    child.stdin?.on("error", () => {{}});
+    child.stdin?.end(JSON.stringify(payload));
   }});
 }}
 
-export const AmbTriggersPlugin = async ({{ directory, worktree }}) => {{
-  const cwd = worktree || directory || process.cwd();
-  const pendingContext = new Map();
+export const AmbTriggersPlugin = async ({{ directory }}) => {{
+  // Not `worktree`: outside Git it is "/". The hook finds the repository root itself.
+  const cwd = directory || process.cwd();
   const startedSessions = new Set();
+  const messageNotes = new Map(); // user message ID -> note shown with that message
+  const callNotes = new Map(); // session and call ID -> note waiting for that call's result
+  const errorNotes = new Map(); // part ID -> note shown with that tool error
 
-  function queueContext(sessionID, text) {{
-    if (!sessionID || !text) return;
-    if (pendingContext.size >= MAX_TRACKED_SESSIONS && !pendingContext.has(sessionID)) {{
-      const oldest = pendingContext.keys().next().value;
-      if (oldest !== undefined) pendingContext.delete(oldest);
-    }}
-    const existing = pendingContext.get(sessionID) || [];
-    if (!existing.includes(text)) {{
-      existing.push(text);
-      pendingContext.set(sessionID, existing);
-    }}
-  }}
+  const hook = (hook_event_name, session_id, fields = {{}}) =>
+    runTriggerHook({{ hook_event_name, session_id, cwd, ...fields }});
 
-  function drainContext(sessionID) {{
-    if (!sessionID) return [];
-    const items = pendingContext.get(sessionID) || [];
-    pendingContext.delete(sessionID);
-    return items;
+  function takeCallNote(sessionID, callID) {{
+    const key = `${{sessionID}}:${{callID}}`;
+    const note = callNotes.get(key) || "";
+    callNotes.delete(key);
+    return note;
   }}
 
   return {{
-    event: async ({{ event }}) => {{
-      if (!event || typeof event !== "object") return;
-      if (event.type === "session.created") {{
-        const sessionID = event.properties?.info?.id;
-        if (!sessionID || startedSessions.has(sessionID)) return;
-        startedSessions.add(sessionID);
-        const ctx = await runTriggerHook({{
-          hook_event_name: "SessionStart",
-          session_id: sessionID,
-          cwd,
-        }});
-        queueContext(sessionID, ctx);
-      }} else if (event.type === "session.deleted") {{
-        const sessionID = event.properties?.info?.id;
-        if (sessionID) {{
-          pendingContext.delete(sessionID);
-          startedSessions.delete(sessionID);
-        }}
-      }}
-    }},
-
     "chat.message": async (input, output) => {{
       const sessionID = input?.sessionID;
-      if (!sessionID) return;
-      const prompt = extractPromptText(output?.parts);
-      if (!prompt) return;
-      const ctx = await runTriggerHook({{
-        hook_event_name: "UserPromptSubmit",
-        session_id: sessionID,
-        prompt,
-        cwd,
-      }});
-      queueContext(sessionID, ctx);
+      if (!sessionID || !output?.message?.id || !Array.isArray(output.parts)) return;
+      const prompt = extractPromptText(output.parts);
+      const isNew = !startedSessions.has(sessionID);
+      startedSessions.add(sessionID);
+      const notes = await Promise.all([
+        isNew ? hook("SessionStart", sessionID) : "",
+        prompt ? hook("UserPromptSubmit", sessionID, {{ prompt }}) : "",
+      ]);
+      messageNotes.set(output.message.id, notes.filter(Boolean).join("\\n"));
     }},
 
     "tool.execute.before": async (input, output) => {{
-      const sessionID = input?.sessionID;
-      if (!sessionID || !input?.tool) return;
-      const ctx = await runTriggerHook({{
-        hook_event_name: "PreToolUse",
-        session_id: sessionID,
+      if (!input?.sessionID || !HOOKED_TOOLS.test(input.tool || "")) return;
+      const note = await hook("PreToolUse", input.sessionID, {{
         tool_name: input.tool,
         tool_input: output?.args && typeof output.args === "object" ? output.args : {{}},
-        cwd,
       }});
-      queueContext(sessionID, ctx);
+      if (note) callNotes.set(`${{input.sessionID}}:${{input.callID}}`, note);
     }},
 
     "tool.execute.after": async (input, output) => {{
-      const sessionID = input?.sessionID;
-      if (!sessionID) return;
+      if (!input?.sessionID || typeof output?.output !== "string") return;
+      const notes = [takeCallNote(input.sessionID, input.callID)];
       if (isToolFailure(output)) {{
-        const ctx = await runTriggerHook({{
-          hook_event_name: "PostToolUseFailure",
-          session_id: sessionID,
-          tool_name: input?.tool || "",
-          error: String(output?.metadata?.error || output?.output || ""),
-          cwd,
-        }});
-        queueContext(sessionID, ctx);
+        notes.push(
+          await hook("PostToolUseFailure", input.sessionID, {{
+            tool_name: input.tool,
+            error: String(output.metadata.error || output.output || "tool failed"),
+          }}),
+        );
       }}
-      const items = drainContext(sessionID);
-      if (items.length > 0 && output && typeof output.output === "string") {{
-        output.output = output.output + "\\n\\n" + items.join("\\n");
-      }}
+      const text = notes.filter(Boolean).join("\\n");
+      if (text) output.output += `\\n\\n${{text}}`;
     }},
 
-    "experimental.chat.system.transform": async (input, output) => {{
-      const sessionID = input?.sessionID;
-      if (!sessionID || !Array.isArray(output?.system)) return;
-      if (!startedSessions.has(sessionID)) {{
-        startedSessions.add(sessionID);
-        const startCtx = await runTriggerHook({{
-          hook_event_name: "SessionStart",
-          session_id: sessionID,
-          cwd,
-        }});
-        queueContext(sessionID, startCtx);
-      }}
-      for (const item of drainContext(sessionID)) {{
-        output.system.push(item);
+    // Notes for prompts, and for tools that threw and so skipped `tool.execute.after`, go in here.
+    // Only the agent's own requests pass through, not the title request that shares its session.
+    // OpenCode rebuilds the messages for every request, so each note is added again every time.
+    "experimental.chat.messages.transform": async (_input, output) => {{
+      const messages = output?.messages || [];
+      const turnStart = messages.findLastIndex((m) => m.info.role === "user");
+      for (const [index, {{ info, parts }}] of messages.entries()) {{
+        const text = messageNotes.get(info.id);
+        if (text && !parts.some((p) => p.text === text)) {{
+          parts.push({{
+            id: `prt_amb_${{info.id}}`,
+            sessionID: info.sessionID,
+            messageID: info.id,
+            type: "text",
+            text,
+            synthetic: true,
+          }});
+        }}
+        for (const part of parts) {{
+          if (part.type !== "tool" || part.state?.status !== "error") continue;
+          const error = String(part.state.error || "");
+          if (index > turnStart && !errorNotes.has(part.id)) {{
+            const notes = [takeCallNote(part.sessionID, part.callID)];
+            if (!STOPPED_BY_USER.test(error)) {{
+              notes.push(
+                await hook("PostToolUseFailure", part.sessionID, {{ tool_name: part.tool, error }}),
+              );
+            }}
+            errorNotes.set(part.id, notes.filter(Boolean).join("\\n"));
+          }}
+          const note = errorNotes.get(part.id);
+          if (note && !error.includes(note)) part.state.error = `${{error}}\\n\\n${{note}}`;
+        }}
       }}
     }},
   }};
@@ -1328,6 +1294,16 @@ export const AmbTriggersPlugin = async ({{ directory, worktree }}) => {{
 
 export default AmbTriggersPlugin;
 """
+
+
+def _cline_rule_paths(*, scope: ConnectorScope, cwd: Path, home: Path) -> list[Path]:
+    if scope == "project":
+        return [cwd / ".clinerules" / "amb-triggers.md", cwd / ".cline" / "rules" / "amb-triggers.md"]
+    return [
+        home / "Documents" / "Cline" / "Rules" / "amb-triggers.md",
+        home / ".cline" / "rules" / "amb-triggers.md",
+        home / "Cline" / "Rules" / "amb-triggers.md",
+    ]
 
 
 def _installed_hook_config_path(
@@ -1436,6 +1412,14 @@ def _split_hook_command(command: str) -> list[str]:
     return tokens
 
 
+def _not_installed_check(client: TriggerClient, scope: ConnectorScope, expected: Path) -> dict[str, Any]:
+    user = " --scope user" if scope == "user" else ""
+    error = f"no AMB triggers in {expected}; run `triggers install {client}{user}`"
+    if client == "claude-code":
+        error += " (the Claude Code plugin brings its own hooks, which this command does not test)"
+    return {"moment": "installed_command", "installed": False, "ok": False, "error": error}
+
+
 def _verify_installed_hook_command(
     client: TriggerClient,
     *,
@@ -1444,11 +1428,16 @@ def _verify_installed_hook_command(
     home: Path,
     temp_home: Path,
 ) -> dict[str, Any]:
-    installed_cmds = _installed_trigger_commands(client, scope=scope, cwd=cwd, home=home)
-    commands = installed_cmds or [_hook_command_string(None, client)]
+    config_path = _installed_hook_config_path(client, scope=scope, cwd=cwd, home=home)
+    assert config_path is not None  # only Cline has none, and it is checked by its rule files
+    commands = _installed_trigger_commands(client, scope=scope, cwd=cwd, home=home)
+    if not commands:
+        return _not_installed_check(client, scope, config_path)
     payload = json.dumps(_session_start_hook_payload(client))
     env = {**os.environ, "AGENT_MEMORY_BRIDGE_HOME": str(temp_home)}
     failures: list[str] = []
+    if client == "opencode" and config_path.read_text(encoding="utf-8") != _render_opencode_plugin_js(commands[0]):
+        failures.append(f"{config_path}: written by another AMB version; run `triggers install opencode` again")
     checked_command = commands[-1]
     for command in commands:
         try:
@@ -1484,7 +1473,7 @@ def _verify_installed_hook_command(
     item: dict[str, Any] = {
         "moment": "installed_command",
         "command": checked_command,
-        "installed": bool(installed_cmds),
+        "installed": True,
         "ok": not failures,
     }
     if failures:
@@ -1513,9 +1502,12 @@ def verify_client_triggers(
             block = render_managed_instruction_block("project:demo")
             ok = MANAGED_BLOCK_START in block and "six workflow moments" in block
             checks.append({"moment": "instruction_block", "support": "instruction_rule", "ok": ok})
+            rule_paths = _cline_rule_paths(scope=scope, cwd=resolved_cwd, home=resolved_home)
+            if not any(path.is_file() for path in rule_paths):
+                checks.append(_not_installed_check(normalized, scope, rule_paths[0]))
             return {
                 "schema": TRIGGER_TEST_SCHEMA,
-                "ok": ok,
+                "ok": all(bool(item["ok"]) for item in checks),
                 "client": normalized,
                 "checks": checks,
             }
@@ -1583,11 +1575,13 @@ def verify_client_triggers(
                     "ok": fail_1 == {} and "additionalContext" in (fail_2.get("hookSpecificOutput") or {}),
                 }
             )
-            handoff_out = run_trigger_hook(
-                normalized,
-                {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Task", "tool_input": {}},
-                bridge_home=temp_home,
+            # An OpenCode subagent gets the rules at the start of its own session.
+            handoff_payload = (
+                {"hook_event_name": "SessionStart", "session_id": f"{sid}-subagent"}
+                if normalized == "opencode"
+                else {"hook_event_name": "PreToolUse", "session_id": sid, "tool_name": "Task", "tool_input": {}}
             )
+            handoff_out = run_trigger_hook(normalized, handoff_payload, bridge_home=temp_home)
             checks.append(
                 {
                     "moment": "subagent_handoff",
