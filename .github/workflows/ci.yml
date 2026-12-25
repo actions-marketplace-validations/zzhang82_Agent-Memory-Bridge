@@ -130,6 +130,18 @@ jobs:
           src/agent_mem_bridge/connectors.py
           src/agent_mem_bridge/triggers.py
           src/agent_mem_bridge/rule_scan.py
+          src/agent_mem_bridge/trust.py
+          src/agent_mem_bridge/upkeep.py
+          src/agent_mem_bridge/consolidate.py
+          src/agent_mem_bridge/memory_trail.py
+          src/agent_mem_bridge/managed_records.py
+          src/agent_mem_bridge/open_item_rules.py
+          src/agent_mem_bridge/open_items.py
+          src/agent_mem_bridge/postmortem_rules.py
+          src/agent_mem_bridge/postmortems.py
+          src/agent_mem_bridge/skill_rules.py
+          src/agent_mem_bridge/skill_use_rules.py
+          src/agent_mem_bridge/skills.py
 
       - name: Core branch coverage
         run: >

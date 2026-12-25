@@ -34,7 +34,7 @@ from .paths import (
 from .poll_cursor import encode_poll_cursor
 from .promotion import promote_entry
 from .provenance import normalize_provenance_mapping, normalize_provenance_value
-from .query import build_tag_filter, recall_candidates, recall_signal_poll_page
+from .query import build_tag_filter, linked_postmortems, recall_candidates, recall_signal_poll_page
 from .recall_eligibility import (
     DEFAULT_RECALL_ELIGIBILITY,
     HISTORICAL_RECALL_ELIGIBILITY,
@@ -71,6 +71,7 @@ from .signals import (
     normalize_signal_status_filter,
     repair_signal_entry,
 )
+from .skill_use_rules import RECORD_TYPE as SKILL_USE
 from .telemetry import Telemetry, hash_label
 
 
@@ -115,6 +116,7 @@ def _collect_default_recall_items(
     eligibility: str,
     diagnostics: dict[str, Any],
     connection: sqlite3.Connection | None = None,
+    wants_skill_uses: bool = False,
 ) -> list[dict[str, Any]]:
     if eligibility == HISTORICAL_RECALL_ELIGIBILITY:
         return fetch_candidates(set())[:limit]
@@ -135,6 +137,7 @@ def _collect_default_recall_items(
             connection=connection,
             suppress_ineligible_procedures=suppress_ineligible_procedures,
             suppress_relation_targets=suppress_relation_targets,
+            wants_skill_uses=wants_skill_uses,
         )
         for reason, count in batch_reason_counts.items():
             suppression_reason_counts[reason] = suppression_reason_counts.get(reason, 0) + count
@@ -151,6 +154,13 @@ def _collect_default_recall_items(
         diagnostics["suppressed_count"] = sum(suppression_reason_counts.values())
         diagnostics["suppression_reason_counts"] = dict(sorted(suppression_reason_counts.items()))
     return eligible[:limit]
+
+
+def _add_linked_postmortems(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> None:
+    linked = linked_postmortems(conn, [str(item["id"]) for item in items if item.get("kind") == "memory"])
+    for item in items:
+        if item["id"] in linked:
+            item["postmortems"] = linked[item["id"]]
 
 
 class MemoryStore:
@@ -529,6 +539,7 @@ class MemoryStore:
         ) as span:
             retrieval_diagnostics: dict[str, Any] = {}
             is_polling_recall = not query_text and kind == "signal"
+            wants_skill_uses = f"kind:{SKILL_USE}" in (tags_any or [])
             is_receipt_recall = should_issue_recall_receipt(query=query_text, kind=kind)
             poll_snapshot_epoch: str | None = None
             recall_receipt: dict[str, Any] | None = None
@@ -574,6 +585,7 @@ class MemoryStore:
                         eligibility=eligibility_mode,
                         diagnostics=retrieval_diagnostics,
                         connection=conn,
+                        wants_skill_uses=wants_skill_uses,
                     )
                     recall_receipt = issue_recall_receipt(
                         secret=self.recall_receipt_secret,
@@ -592,6 +604,7 @@ class MemoryStore:
                         since=cleaned_since,
                         evidence_context=evidence_context,
                     )
+                    _add_linked_postmortems(conn, items)
             else:
                 candidate_limit = _recall_candidate_limit(search_limit, eligibility=eligibility_mode)
                 items = _collect_default_recall_items(
@@ -616,7 +629,10 @@ class MemoryStore:
                     limit=search_limit,
                     eligibility=eligibility_mode,
                     diagnostics=retrieval_diagnostics,
+                    wants_skill_uses=wants_skill_uses,
                 )
+                with self._connect() as conn:
+                    _add_linked_postmortems(conn, items)
             next_since = (
                 self._poll_cursor(
                     items,
