@@ -7,6 +7,7 @@ See docs/adr/0003-memory-upkeep.md for why similar text is only ever a candidate
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 import unicodedata
 from collections import Counter, defaultdict
@@ -40,6 +41,7 @@ SEMANTIC_SIMILARITY = 0.85
 
 SAME_TEXT = "same text as another record"
 SAME_WORDS = "same words in the same order as another record"
+ALMOST_SAME = "almost the same text as another record"
 DISAGREES = "may disagree with another record"
 NEEDS_LOOK = "trust is low"
 
@@ -64,7 +66,14 @@ _BOOKKEEPING_FIELDS = frozenset(
 )
 _OPENING = "'\"([{“‘「『"
 _CLOSING = ".,;:!?'\")]}”’」』。，；：！？、"
-_FILLER_WORDS = frozenset("a an the that is are was were be been of please".split())
+# Without "was", because "the owner was Ann" and "the owner is Ann" say different things.
+_FILLER_WORDS = frozenset("a an the that is are be of please".split())
+_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+_BULLET_RE = re.compile(r"^[-*•][ \t]+(?=[^\s\d])")
+# Bold around words, not the ``**`` of a glob or of code.
+_BOLD_RE = re.compile(r"(?<!\S)\*\*(?=[^\s*/.])([^*]*[^\s*/])\*\*(?=[\s.,:;!?。，：；！？]|$)")
+# In ``src/a.py.``, ``..`` and a lone ``.`` the last one can be part of a path.
+_FULL_STOP_RE = re.compile(r"[^/\\._:~$@=]+[.。]")
 
 
 def meaningful_text(content: str) -> str:
@@ -77,21 +86,69 @@ def meaningful_text(content: str) -> str:
     )
 
 
-def text_key(content: str) -> tuple[str, ...]:
-    """The words of a record in order, ignoring case, spacing and the punctuation of prose.
+def _words(content: str) -> tuple[list[str], list[str]]:
+    """The words of a record in order, and the code in it. A word has ``\\0<number>\\0`` where the code was."""
 
-    Symbols that carry meaning stay: ``C++``, ``-5``, ``.env`` and ``!=`` are not ``C``, ``5``, ``env`` and ``=``.
+    if "\0" in content:
+        return [content], []
+    code: list[str] = []
+
+    def put_aside(match: re.Match[str]) -> str:
+        code.append(match[2])
+        return f"\0{len(code) - 1}\0"
+
+    words: list[str] = []
+    for line in _CODE_RE.sub(put_aside, content).split("\n"):
+        text = line.strip(" \t\r")
+        indent = line[: line.index(text)]
+        # An indented ``source:`` is not a field of the record.
+        if not text or (not indent and not meaningful_text(text)):
+            continue
+        text = _BOLD_RE.sub(r"\1", _BULLET_RE.sub("", text))
+        # Not str.split: a no-break or ideographic space can be part of a file name.
+        found = [word for word in re.split(r"[ \t]+", text) if word]
+        if _FULL_STOP_RE.fullmatch(found[-1]):
+            found[-1] = found[-1][:-1]
+        words.extend([*(["\n"] if words else []), *([indent] if indent else []), *found])
+    return words, code
+
+
+def _with_code(words: list[str], code: list[str]) -> tuple[str, ...]:
+    return tuple(re.sub(r"\0(\d+)\0", lambda match: code[int(match[1])], word) if code else word for word in words)
+
+
+def text_key(content: str) -> tuple[str, ...]:
+    """The words of a record in order. Only records with equal words may be archived without a person or a model.
+
+    What does not count: blank lines, repeated spaces in a line, bullets, bold, the marks around code, and the full
+    stop after the last word of a line. Every other character counts, because it can name something else:
+    ``Src/a.py`` and ``src/a.py``, ``A.py`` with a full-width A, ``save`` and ``save!``, ``docs/`` and ``docs/**``.
+    Code counts exactly as it is written, and a full stop after a path stays.
     """
 
-    text = unicodedata.normalize("NFKC", meaningful_text(content)).casefold().replace("**", "").replace("`", "")
+    return _with_code(*_words(content))
+
+
+def word_key(content: str) -> tuple[str, ...]:
+    """``text_key`` without filler words. A capital ``A`` stays, because it can be a name, and so does code."""
+
+    words, code = _words(content)
+    return _with_code([word for word in words if word not in _FILLER_WORDS], code)
+
+
+def loose_text_key(content: str) -> tuple[str, ...]:
+    """The words without case, layout, quotes, brackets, punctuation at the ends, and forms such as full width.
+
+    Records that are equal here are worth a look by a person. They are never archived for it.
+    """
+
+    text = unicodedata.normalize("NFKC", meaningful_text(content)).replace("**", "").replace("`", "").casefold()
     words = (word.lstrip(_OPENING).rstrip(_CLOSING) for word in text.split())
     return tuple(word for word in words if word and word not in {"-", "*", "•"})
 
 
-def word_key(content: str) -> tuple[str, ...]:
-    """``text_key`` without filler words. Two records are the same claim only when these are equal."""
-
-    return tuple(word for word in text_key(content) if word not in _FILLER_WORDS)
+def loose_word_key(content: str) -> tuple[str, ...]:
+    return tuple(word for word in loose_text_key(content) if word not in _FILLER_WORDS)
 
 
 def claim_text(memory: MemoryRow) -> str:
@@ -108,6 +165,8 @@ class Fold:
     layer: int
     # Set when another record points at the copy by id, so it stays where it is.
     held_by: str | None = None
+    # Set when only the loose key is equal. A person has to say whether the difference matters, so it stays as well.
+    almost: bool = False
 
 
 @dataclass(slots=True)
@@ -126,7 +185,7 @@ class Survey:
     similarity: dict[str, Any] = field(default_factory=dict)
 
     def archivable(self, layer: int) -> list[Fold]:
-        return [fold for fold in self.folds if fold.held_by is None and fold.layer <= layer]
+        return [fold for fold in self.folds if fold.held_by is None and not fold.almost and fold.layer <= layer]
 
 
 def survey_store(
@@ -176,15 +235,29 @@ def survey_store(
 
     folded: set[str] = set()
 
-    def fold(members: list[MemoryRow], layer: int) -> MemoryRow:
+    def fold(members: list[MemoryRow], layer: int, *, almost: bool = False) -> MemoryRow:
         keeper, *copies = sorted(members, key=lambda memory: _keep_order(memory, survey.trust, referenced))
         for copy in copies:
-            survey.folds.append(Fold(copy, keeper, layer, referenced.get(copy.id)))
+            if almost and known_apart(keeper, copy):
+                continue
+            survey.folds.append(Fold(copy, keeper, layer, referenced.get(copy.id), almost))
             folded.add(copy.id)
         return keeper
 
-    for group in same_text:
-        fold(group, 1)
+    def fold_by(
+        members: list[MemoryRow],
+        layer: int,
+        key: Callable[[str], tuple[str, ...]],
+        loose: Callable[[str], tuple[str, ...]],
+    ) -> list[MemoryRow]:
+        """Fold what is equal, then report what is almost equal. Returns the records that are kept."""
+
+        kept = [fold([members[index] for index in same], layer) for same in _groups(key(m.content) for m in members)]
+        variants = [[kept[index] for index in same] for same in _groups(loose(m.content) or m.id for m in kept)]
+        return [fold(group, layer, almost=True) for group in variants]
+
+    for indexes in _groups((memory.namespace, loose_text_key(memory.content) or memory.id) for memory in foldable):
+        fold_by([foldable[index] for index in indexes], 1, text_key, loose_text_key)
     survey.shared = [
         [foldable[index] for index in indexes]
         for indexes in _groups(text_key(memory.content) or memory.id for memory in foldable)
@@ -194,9 +267,7 @@ def survey_store(
     unique = [memory for memory in foldable if memory.id not in folded]
     clusters = _similar_clusters(conn, unique, survey, evidence, threshold)
     for cluster in clusters:
-        by_words = _groups(word_key(memory.content) for memory in cluster)
-        same = [[cluster[index] for index in indexes] for indexes in by_words]
-        kept = [fold(members, 2) for members in same]
+        kept = fold_by(cluster, 2, word_key, loose_word_key)
         if len(kept) > 1:
             survey.disagreements.append(sorted(kept, key=lambda memory: (memory.created_at, memory.id)))
     return survey
@@ -336,7 +407,8 @@ def _unit(vector: dict[Any, float] | Counter[Any]) -> dict[Any, float]:
 def funnel(survey: Survey) -> list[dict[str, Any]]:
     """Each step, how many records reach it, and why the others fell out."""
 
-    copies = {fold.copy.id: fold for fold in survey.folds}
+    copies = {fold.copy.id for fold in survey.folds}
+    same = [fold for fold in survey.folds if not fold.almost]
     disputed = {memory.id for cluster in survey.disagreements for memory in cluster}
     unique = [memory for memory_id, memory in survey.current.items() if memory_id not in copies]
     low = [memory for memory in unique if survey.trust[memory.id].level == "needs a look"]
@@ -359,8 +431,9 @@ def funnel(survey: Survey) -> list[dict[str, Any]]:
             "step": "unique",
             "count": len(unique),
             "dropped": _dropped(
-                (SAME_TEXT, [memory_id for memory_id, fold in copies.items() if fold.layer == 1]),
-                (SAME_WORDS, [memory_id for memory_id, fold in copies.items() if fold.layer == 2]),
+                (SAME_TEXT, [fold.copy.id for fold in same if fold.layer == 1]),
+                (SAME_WORDS, [fold.copy.id for fold in same if fold.layer == 2]),
+                (ALMOST_SAME, [fold.copy.id for fold in survey.folds if fold.almost]),
             ),
         },
         {

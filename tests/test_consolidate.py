@@ -18,7 +18,7 @@ from agent_mem_bridge.cli import main
 from agent_mem_bridge.consolidate import consolidate, render_markdown, run_nightly, startup_notice, undo
 from agent_mem_bridge.schema import CURRENT_SCHEMA_VERSION
 from agent_mem_bridge.storage import MemoryStore
-from agent_mem_bridge.upkeep import text_key, word_key
+from agent_mem_bridge.upkeep import loose_text_key, text_key, word_key
 
 NS = "project:shop"
 CASES = Path(__file__).resolve().parents[1] / "benchmark" / "decision-recall-cases.json"
@@ -60,13 +60,13 @@ def seed_copies(store: MemoryStore) -> tuple[str, str, str]:
     )["id"]
     same_text = store.store(
         NS,
-        decision("use pnpm, not npm", "lockfile drift  broke CI"),
+        decision("Use pnpm, not npm", "Lockfile drift  broke CI"),
         source_client="claude-code",
         session_id="two",
         tags=["domain:build"],
     )["id"]
     same_words = store.store(
-        NS, decision("Use the pnpm, not npm.", "The lockfile drift broke CI."), source_client="cursor"
+        NS, decision("Use the pnpm, not npm.", "Lockfile drift broke the CI."), source_client="cursor"
     )["id"]
     return kept, same_text, same_words
 
@@ -121,6 +121,24 @@ def test_recall_check_shows_copies_leaving_and_the_rest_staying(store: MemorySto
         ("Commit the env file.", "Commit the .env file."),
         ("Offset the grid by 5.", "Offset the grid by -5."),
         ("部署前先跑测试。", "部署后再跑测试。"),
+        ("Build Src/Widget.py.", "Build src/widget.py."),
+        ("Set the `retryLimit` option.", "Set the retrylimit option."),
+        ("Build src/A.py.", "Build src/\uff21.py."),
+        ("Build src/\u00e9.py.", "Build src/e\u0301.py."),
+        ("Open my\u3000notes.md.", "Open my notes.md."),
+        ("Call save! in the job.", "Call save in the job."),
+        ("Lint docs/** first.", "Lint docs/ first."),
+        ("Install with pip install -e .", "Install with pip install -e"),
+        ("Return [1] when empty.", "Return 1 when empty."),
+        ("Build `src/widget.py`", "Build `src/widget.py\u3002`"),
+        ("Build src/widget.py", "Build src/widget.py\u3002"),
+        ("Match `a  b` only.", "Match `a b` only."),
+        ("Call f(**a, b**) first.", "Call f(a, b) first."),
+        ("Start at\n- 5 degrees.", "Start at\n5 degrees."),
+        ("Keep this:\n```yaml\na:\n  b: 1\n```", "Keep this:\n```yaml\na:\nb: 1\n```"),
+        ("Keep this:\n```yaml\nsource: a\n```", "Keep this:\n```yaml\nsource: b\n```"),
+        ("Deploy to region A.", "Deploy to region."),
+        ("The owner was Ann.", "The owner is Ann."),
     ],
 )
 def test_records_that_differ_in_meaning_are_never_archived(store: MemoryStore, left: str, right: str) -> None:
@@ -130,12 +148,36 @@ def test_records_that_differ_in_meaning_are_never_archived(store: MemoryStore, l
     assert {item["id"] for item in store.browse(NS)["items"]} == ids
 
 
+@pytest.mark.parametrize("paths", [("Src/Widget.py", "src/widget.py"), ("src/A.py", "src/\uff21.py")])
+def test_almost_the_same_text_is_reported_and_never_archived(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, paths: tuple[str, str]
+) -> None:
+    """#171, #181: these are two files. The night run used to hide one."""
+    ids = [store.store(NS, f"Build {path}.")["id"] for path in paths]
+    monkeypatch.setenv("AGENT_MEMORY_BRIDGE_UPKEEP_NIGHTLY", "apply")
+    report = run_nightly(store.db_path, now=night(4))
+    assert report is not None and report["archived"] == [] and report["run_id"] is None
+    assert {item["id"] for item in store.browse(NS)["items"]} == set(ids)
+    assert [(pair["kept"]["id"], pair["copy"]["id"]) for pair in report["almost_the_same"]] == [tuple(ids)]
+    assert report["may_disagree"] == []
+    assert "Almost the same" in render_markdown(report)
+
+    store.annotate(ids[0], tags=[f"distinct_from:{ids[1]}"])
+    settled = consolidate(store.db_path, namespace=NS)
+    assert settled["almost_the_same"] == [] and settled["may_disagree"] == []
+
+
 def test_text_key_ignores_layout_and_bookkeeping_only() -> None:
     left = "record_type: decision\nclaim: **Use** `pnpm`.\nsource: user\nconfidence: validated"
-    right = "record_type: decision\n\nclaim:  use pnpm\nevidence_refs: package.json:3"
+    right = "record_type: decision\n\nclaim:  Use pnpm\nevidence_refs: package.json:3"
     assert text_key(left) == text_key(right)
-    assert word_key("Run the tests.") == word_key("run tests")
-    assert text_key("Run the tests.") != text_key("run tests")
+    assert word_key("Run the tests.") == word_key("Run tests")
+    assert text_key("Run the tests.") != text_key("Run tests")
+    assert text_key("- **Use pnpm, not npm.**") == text_key("Use pnpm, not npm")
+    # A full stop after a sentence is layout, also behind code. In the code it is part of the name.
+    assert text_key("Build `src/widget.py`.") == text_key("Build `src/widget.py`") == text_key("Build src/widget.py")
+    assert word_key("Rename `a` to b") != word_key("Rename to b")
+    assert loose_text_key("Call \u201cSave!\u201d") == loose_text_key("call save")
 
 
 def test_disagreements_are_listed_and_can_be_settled(store: MemoryStore) -> None:
@@ -165,7 +207,7 @@ def test_words_find_most_rewritten_decisions_and_no_unrelated_pair(store: Memory
 
 def test_a_copy_that_another_record_points_at_stays(store: MemoryStore) -> None:
     kept, same_text, _ = seed_copies(store)
-    also = store.store(NS, decision("USE PNPM, NOT NPM", "Lockfile drift broke CI!"))["id"]
+    also = store.store(NS, decision("Use  pnpm, not npm", "Lockfile drift broke CI"))["id"]
     for target in (kept, same_text):
         store.store(NS, f"claim: The install script calls {target[-8:]}\ndepends_on: {target}")
     report = consolidate(store.db_path, namespace=NS, apply=True)
@@ -206,6 +248,114 @@ def test_undo_brings_back_every_copy(store: MemoryStore) -> None:
     assert set(recalled(store, "pnpm npm")) == before
     assert undo(store.db_path, report["run_id"])["found"] is False
     assert undo(store.db_path, "no-such-run")["found"] is False
+
+
+def everything(store: MemoryStore) -> list[tuple[Any, ...]]:
+    """What a reader can find. The notes about what was done and undone stay."""
+    return [row for row in rows(store) if row[0] != "memory_annotations"]
+
+
+def tags_of(store: MemoryStore, memory_id: str) -> list[str]:
+    return next(item["tags"] for item in store.browse(NS, limit=50)["items"] if item["id"] == memory_id)
+
+
+def test_a_failed_label_transfer_leaves_the_copy_in_place(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#172: the copy was archived first, so a failure hid it and lost its label."""
+    seed_copies(store)
+    before = rows(store)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("tag transfer failed")
+
+    monkeypatch.setattr(consolidate_module, "annotate_in_transaction", fail)
+    with pytest.raises(OSError, match="tag transfer failed"):
+        consolidate(store.db_path, namespace=NS, apply=True)
+    assert rows(store) == before
+
+
+def test_undo_takes_off_the_labels_that_the_run_added(store: MemoryStore) -> None:
+    kept, same_text, _ = seed_copies(store)
+    before = tags_of(store, kept)
+    report = consolidate(store.db_path, namespace=NS, apply=True)
+    assert "domain:build" in tags_of(store, kept)
+    store.annotate(kept, tags=["domain:mine"])
+    result = undo(store.db_path, report["run_id"])
+    assert result["removed_tags"] == [{"id": kept, "tags": ["domain:build"]}]
+    assert tags_of(store, kept) == [*before, "domain:mine"]
+    assert [item["id"] for item in store.recall(NS, "pnpm", tags_any=["domain:build"])["items"]] == [same_text]
+
+
+def test_undo_keeps_a_label_that_someone_asked_for_since(store: MemoryStore) -> None:
+    kept, _, _ = seed_copies(store)
+    report = consolidate(store.db_path, namespace=NS, apply=True)
+    store.annotate(kept, tags=["domain:build"])  # It is there already, from the copy.
+    assert undo(store.db_path, report["run_id"])["removed_tags"] == []
+    assert "domain:build" in tags_of(store, kept)
+
+
+def test_undo_keeps_a_label_that_another_archived_copy_needs(store: MemoryStore) -> None:
+    kept, _, same_words = seed_copies(store)
+    store.annotate(same_words, tags=["domain:build"])
+    first = consolidate(store.db_path, namespace=NS, apply=True)
+    consolidate(store.db_path, namespace=NS, apply=True, layer=2)
+    assert undo(store.db_path, first["run_id"])["removed_tags"] == []
+    assert "domain:build" in tags_of(store, kept)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("had_it_before", [False, True])
+def test_two_runs_can_be_undone_in_any_order(store: MemoryStore, order: tuple[int, int], had_it_before: bool) -> None:
+    """#172: the label stayed for good when the first run was undone before the second."""
+    kept, _, same_words = seed_copies(store)
+    store.annotate(same_words, tags=["domain:build"])
+    if had_it_before:
+        store.annotate(kept, tags=["domain:build"])
+    before = everything(store)
+    runs = [consolidate(store.db_path, namespace=NS, apply=True, layer=layer)["run_id"] for layer in (1, 2)]
+    for index in order:
+        assert undo(store.db_path, runs[index])["skipped"] == []
+    assert everything(store) == before
+    assert [undo(store.db_path, run)["found"] for run in runs] == [False, False]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_a_copy_of_a_copy_can_be_undone_in_any_order(store: MemoryStore, order: tuple[int, int]) -> None:
+    """The record that the first run kept is itself archived by the second, and hands its new label on."""
+    first = store.store(NS, decision("Use the pnpm, not npm"))["id"]
+    store.store(NS, decision("Use the  pnpm, not npm"), tags=["domain:build"])
+    runs = [consolidate(store.db_path, namespace=NS, apply=True)["run_id"]]
+    before_second = everything(store)
+    best = store.store(NS, decision("Use pnpm, not npm", source="user-direction"), session_id="two")["id"]
+    runs.append(consolidate(store.db_path, namespace=NS, apply=True, layer=2)["run_id"])
+    assert [item["id"] for item in store.browse(NS)["items"]] == [best] and "domain:build" in tags_of(store, best)
+    for index in order:
+        assert undo(store.db_path, runs[index])["skipped"] == []
+    assert len(store.browse(NS)["items"]) == 3
+    assert "domain:build" not in [*tags_of(store, best), *tags_of(store, first)]
+    assert before_second != everything(store)
+
+
+def test_undo_brings_back_the_rest_when_a_copy_was_forgotten(store: MemoryStore) -> None:
+    kept, same_text, same_words = seed_copies(store)
+    before = tags_of(store, kept)
+    report = consolidate(store.db_path, namespace=NS, apply=True, layer=2)
+    store.forget(same_text)
+    assert undo(store.db_path, report["run_id"])["restored"] == [same_words]
+    assert tags_of(store, kept) == before
+
+
+def test_a_label_goes_when_the_last_copy_that_had_it_was_forgotten(store: MemoryStore) -> None:
+    """#172: the first run was undone, so nothing pointed at the label once the second copy was gone."""
+    kept, _, same_words = seed_copies(store)
+    store.annotate(same_words, tags=["domain:build"])
+    before = tags_of(store, kept)
+    runs = [consolidate(store.db_path, namespace=NS, apply=True, layer=layer)["run_id"] for layer in (1, 2)]
+    undo(store.db_path, runs[0])
+    assert "domain:build" in tags_of(store, kept)
+    store.forget(same_words)
+    assert undo(store.db_path, runs[1])["removed_tags"] == [{"id": kept, "tags": ["domain:build"]}]
+    assert tags_of(store, kept) == before
+    assert undo(store.db_path, runs[1])["found"] is False
 
 
 def test_undo_does_not_bring_back_a_rule_that_was_replaced_since(store: MemoryStore) -> None:
@@ -283,8 +433,135 @@ def test_layer_three_remembers_that_two_records_differ(
 ) -> None:
     seed_notes(store)
     use_model(monkeypatch, tmp_path, "{'answer': 'different'}")
-    consolidate(store.db_path, namespace=NS, apply=True, layer=3)
+    report = consolidate(store.db_path, namespace=NS, apply=True, layer=3)
     assert consolidate(store.db_path, namespace=NS)["may_disagree"] == []
+
+    # The answer changed what later reports show, so the run has an id and can be undone (#172).
+    result = undo(store.db_path, report["run_id"])
+    assert result["found"] and result["restored"] == []
+    assert len(consolidate(store.db_path, namespace=NS)["may_disagree"]) == 1
+    assert undo(store.db_path, report["run_id"])["found"] is False
+
+
+def test_a_run_that_stops_partway_names_its_id(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_copies(store)
+    seed_notes(store)
+    before = everything(store)
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+    archive = consolidate_module._archive
+
+    def fail_on_merge(*args: Any) -> None:
+        if args[-1][0][1] == 3:
+            raise OSError("disk full")
+        archive(*args)
+
+    monkeypatch.setattr(consolidate_module, "_archive", fail_on_merge)
+    assert main(["consolidate", "--apply", "--layer", "3", "--namespace", NS]) == 2
+    error = capsys.readouterr().err
+    assert "disk full" in error and "--undo" in error
+    run_id = error.rsplit("--undo ", 1)[1].split("`")[0]
+
+    # The first layers were done. The merge that failed left nothing (#172).
+    assert not any("one hour" in item["content"] for item in store.browse(NS)["items"])
+    result = undo(store.db_path, run_id)
+    assert len(result["restored"]) == 2 and result["removed_merges"] == []
+    assert everything(store) == before
+
+
+def test_a_merge_that_fails_leaves_its_records_as_they_were(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#172: the merged text was committed first, so all three were current."""
+    store.annotate(sorted(seed_notes(store))[0], tags=["domain:cache"])
+    before = rows(store)
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(consolidate_module, "annotate_in_transaction", fail)
+    with pytest.raises(OSError, match="^disk full$"):
+        consolidate(store.db_path, namespace=NS, apply=True, layer=3)
+    assert rows(store) == before
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("merge_is_kept", [False, True])
+def test_a_merge_goes_when_its_run_is_undone(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: tuple[int, int], merge_is_kept: bool
+) -> None:
+    """Also when a later run archived the merged text, or archived a copy under it."""
+    sources = seed_notes(store)
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+    runs = [consolidate(store.db_path, namespace=NS, apply=True, layer=3)["run_id"]]
+    source = "" if merge_is_kept else "\nsource: user-direction"
+    later = store.store(NS, f"claim: Checkout cache:  one hour{source}\nconfidence: candidate", tags=["domain:cache"])
+    second = consolidate(store.db_path, namespace=NS, apply=True)
+    assert (second["archived"][0]["copy"]["id"] == later["id"]) is merge_is_kept
+    runs.append(second["run_id"])
+    for index in order:
+        assert undo(store.db_path, runs[index])["skipped"] == []
+    assert {item["id"] for item in store.browse(NS)["items"]} == {*sources, later["id"]}
+    assert "merged-by-model" not in tags_of(store, later["id"])
+
+
+def test_undo_brings_back_the_sources_of_a_forgotten_merge(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sources = seed_notes(store)
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+    report = consolidate(store.db_path, namespace=NS, apply=True, layer=3)
+    store.forget(report["layers"]["3"]["applied"][0]["keeper"])
+    assert store.browse(NS)["items"] == []
+    assert set(undo(store.db_path, report["run_id"])["restored"]) == sources
+    assert {item["id"] for item in store.browse(NS)["items"]} == sources
+
+
+def test_undo_takes_a_merge_back_when_a_source_was_forgotten(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first, second = seed_notes(store)
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+    report = consolidate(store.db_path, namespace=NS, apply=True, layer=3)
+    store.forget(first)
+    undo(store.db_path, report["run_id"])
+    assert [item["id"] for item in store.browse(NS)["items"]] == [second]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_a_merge_of_a_merge_goes_as_well(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: tuple[int, int]
+) -> None:
+    ids = seed_notes(store)
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: The checkout cache expires hourly.'}")
+    runs = [consolidate(store.db_path, namespace=NS, apply=True, layer=3)["run_id"]]
+    ids.add(store.store(NS, "claim: The checkout cache expires hourly, not daily")["id"])
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+    runs.append(consolidate(store.db_path, namespace=NS, apply=True, layer=3)["run_id"])
+    assert len(store.browse(NS)["items"]) == 1
+    for index in order:
+        undo(store.db_path, runs[index])
+    assert {item["id"] for item in store.browse(NS)["items"]} == ids
+
+
+def test_a_merge_is_dropped_when_a_record_changed_meanwhile(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first, second = sorted(seed_notes(store))
+    use_model(monkeypatch, tmp_path, "{'answer': 'merge', 'content': 'claim: Checkout cache: one hour.'}")
+    ask = consolidate_module.ask_model
+
+    def slow(survey: Any) -> Any:
+        answer = ask(survey)
+        store.revise(first, replacement_content="claim: The checkout cache is gone")
+        return answer
+
+    monkeypatch.setattr(consolidate_module, "ask_model", slow)
+    report = consolidate(store.db_path, namespace=NS, apply=True, layer=3)
+    assert report["layers"]["3"]["applied"] == [] and report["run_id"] is None
+    assert second in {item["id"] for item in store.browse(NS)["items"]}
 
 
 def test_a_model_cannot_touch_what_the_user_decided(
@@ -303,7 +580,14 @@ def test_a_model_cannot_touch_what_the_user_decided(
     assert {item["id"] for item in store.browse(NS)["items"]} == ids
 
 
-@pytest.mark.parametrize("answer", ["{'answer': 'maybe'}", "['same']", "{'answer': 'merge', 'content': ''}"])
+# A merged text may not retire another record or pass for a decision.
+SUPERSEDES = "{'answer': 'merge', 'content': 'claim: One hour.\\nsupersedes: ' + ids[0]}"
+DECIDES = "{'answer': 'merge', 'content': 'record_type: decision\\nclaim: One hour.'}"
+
+
+@pytest.mark.parametrize(
+    "answer", ["{'answer': 'maybe'}", "['same']", "{'answer': 'merge', 'content': ''}", SUPERSEDES, DECIDES]
+)
 def test_a_bad_model_answer_changes_nothing(
     store: MemoryStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str
 ) -> None:

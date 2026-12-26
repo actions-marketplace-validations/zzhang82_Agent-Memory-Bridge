@@ -10,7 +10,21 @@ RECORD_TYPE = "postmortem"
 PREFIX = "PM"
 STATES = ("open", "mitigated", "closed")
 
-CARRIED = ("claim", "date", "cause", "bad", "good", "prevention", "applies_to", "evidence_refs", "source_file")
+CARRIED = (
+    "claim",
+    "date",
+    "cause",
+    "bad",
+    "good",
+    "prevention",
+    "applies_to",
+    "evidence_refs",
+    "source_file",
+    "source_folder",
+    "source_repository",
+)
+# A revision with such a field and no value, as in ``cause:``, empties it. Without the field, the old value stays.
+CAN_BE_EMPTY = ("cause", "bad", "good", "prevention", "applies_to")
 # An imported folder keeps the numbers that code and docs already refer to.
 KEEPS_NUMBER = True
 
@@ -30,7 +44,9 @@ def revised_record(
 
 
 def is_same(known: StructuredRecord, fields: dict[str, str | None]) -> bool:
-    return all(same_text(known.first(name), fields[name]) for name in ("claim", "date", "source_file"))
+    return all(same_text(known.first(name), fields[name]) for name in ("claim", "date")) and all(
+        known.first(name) == fields[name] for name in ("source_file", "source_folder", "source_repository")
+    )
 
 
 def summary(record: StructuredRecord) -> str:

@@ -21,6 +21,7 @@ from typing import Any
 
 from .command_provider import CommandProviderError, run_json_command
 from .filesystem_safety import ensure_private_file
+from .managed_records import managed_type
 from .memory_cli import resolve_default_namespace, truncate_on_word
 from .open_items import digest, render_digest
 from .paths import (
@@ -32,12 +33,29 @@ from .paths import (
     resolve_upkeep_model_timeout_seconds,
     resolve_upkeep_nightly,
 )
-from .repository import ARCHIVE_REASON, MemoryRow, delete_entry_in_transaction
-from .revisions import RESERVED_POLICY_TAG_PREFIXES, annotate_entry
+from .repository import (
+    ARCHIVE_REASON,
+    MemoryRow,
+    delete_entry_in_transaction,
+    exact_content_hash_for_content,
+    fetch_row_by_id,
+    insert_in_transaction,
+    merge_tags,
+)
+from .repository import CONSOLIDATE_APP as SOURCE_APP
+from .repository import CONSOLIDATE_UNDO_APP as UNDO_SOURCE_APP
+from .revisions import (
+    RESERVED_POLICY_TAG_PREFIXES,
+    annotate_in_transaction,
+    handed_over_tags,
+    notes_on,
+    write_tags,
+)
 from .service_lock import ServiceFileLock, ServiceLockConflict
 from .skills import DEFAULT_NAMESPACE, default_catalogs, render_verify, verify
 from .state_io import load_json_state, open_database_read_only, write_json_state_atomic
 from .storage import MemoryStore
+from .structured_record import parse_structured_content
 from .trust import origin
 from .upkeep import (
     DISTINCT_TAG,
@@ -55,8 +73,6 @@ from .upkeep import (
 REPORT_SCHEMA = "memory.consolidate.v1"
 UNDO_SCHEMA = "memory.consolidate_undo.v1"
 ACTOR = "amb-consolidate"
-SOURCE_APP = "agent-memory-bridge-consolidate"
-UNDO_SOURCE_APP = "agent-memory-bridge-consolidate-undo"
 
 # The user's own words. A model may comment on these and may not merge, archive or silence them.
 PROTECTED_TYPES = frozenset({"decision", "constraint", "postmortem"})
@@ -67,6 +83,10 @@ KEPT_REPORTS = 14
 LATEST_REPORT = "latest.json"
 FIRST_CHECK_SECONDS = 60
 CHECK_SECONDS = 3600
+
+
+class PartlyApplied(RuntimeError):
+    """A run stopped after it had changed something. The message has the run id, so what it did can be undone."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,9 +130,14 @@ def consolidate(
     if apply:
         run_id = f"{generated_at:%Y%m%dT%H%M%SZ}-{os.urandom(3).hex()}"
         store = MemoryStore(db_path)
-        folds = _archive_copies(store, run_id, apply_layer, namespace, threshold, repository_root)
-        merged = _apply_verdicts(store, run_id, verdicts)
-        if not folds and not merged:
+        try:
+            folds = _archive_copies(store, run_id, apply_layer, namespace, threshold, repository_root)
+            merged = _apply_verdicts(store, run_id, verdicts)
+        except Exception as exc:
+            if not _changed_anything(store, run_id):
+                raise
+            raise PartlyApplied(f"stopped partway: {exc}. Undo what it did with `consolidate --undo {run_id}`") from exc
+        if not _changed_anything(store, run_id):
             run_id = ""
     return _report(
         survey,
@@ -142,34 +167,93 @@ def _archive_copies(
         try:
             survey = survey_store(conn, namespace=namespace, threshold=threshold, repository_root=repository_root)
             folds = survey.archivable(layer)
+            copies: dict[str, list[Fold]] = {}
             for fold in folds:
-                _link(store, conn, run_id, fold.layer, fold.copy.id, fold.keeper.id)
+                copies.setdefault(fold.keeper.id, []).append(fold)
+            for keeper_id, group in copies.items():
+                _archive(store, conn, run_id, keeper_id, [(fold.copy, fold.layer) for fold in group])
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
-    # The kept record takes over the copy's labels, so a filter that found the copy still finds the text.
-    labels: dict[str, list[str]] = {}
-    for fold in folds:
-        extra = [
-            tag
-            for tag in fold.copy.tags
-            if tag not in fold.keeper.tags and not tag.startswith((*RESERVED_POLICY_TAG_PREFIXES, DISTINCT_TAG))
-        ]
-        if extra:
-            labels.setdefault(fold.keeper.id, []).extend(extra)
-    for keeper_id, tags in labels.items():
-        annotate_entry(store, keeper_id, tags=tags, provenance=_signature(run_id), actor=ACTOR)
     return folds
 
 
-def _link(store: MemoryStore, conn: sqlite3.Connection, run_id: str, layer: int, copy_id: str, keeper_id: str) -> None:
-    why = {1: "same text", 2: "same words in the same order", 3: "settled by the configured model"}[layer]
-    conn.execute(
-        "INSERT OR IGNORE INTO memory_revisions (predecessor_id, successor_id, actor, reason, created_at)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (copy_id, keeper_id, ACTOR, f"{ARCHIVE_REASON}{run_id} layer={layer}: {why}", store._utc_now()),
+def _archive(
+    store: MemoryStore, conn: sqlite3.Connection, run_id: str, keeper_id: str, copies: list[tuple[MemoryRow, int]]
+) -> None:
+    """Link each copy to the kept record, which takes over their labels, so a filter that found a copy still works."""
+
+    why = {1: "same text", 2: "same words in the same order", 3: "settled by the configured model"}
+    for copy, layer in copies:
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_revisions (predecessor_id, successor_id, actor, reason, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (copy.id, keeper_id, ACTOR, f"{ARCHIVE_REASON}{run_id} layer={layer}: {why[layer]}", store._utc_now()),
+        )
+    keeper = read_current(conn, keeper_id)
+    labels = {label for copy, _ in copies for label in _labels(copy)} - set(keeper.tags if keeper else ())
+    if labels:
+        _tag(store, conn, run_id, keeper_id, sorted(labels))
+
+
+def _labels(memory: MemoryRow) -> list[str]:
+    return [tag for tag in memory.tags if not tag.startswith((*RESERVED_POLICY_TAG_PREFIXES, DISTINCT_TAG))]
+
+
+def _tag(store: MemoryStore, conn: sqlite3.Connection, run_id: str, memory_id: str, tags: list[str]) -> None:
+    annotate_in_transaction(
+        conn,
+        memory_id,
+        tags=tags,
+        provenance=_signature(run_id),
+        actor=ACTOR,
+        created_at=store._utc_now(),
     )
+
+
+def _changed_anything(store: MemoryStore, run_id: str) -> bool:
+    with store._connect() as conn:
+        return bool(_run_links(conn, run_id) or _run_tags(conn, run_id) or _run_merges(conn, run_id))
+
+
+def _run_links(conn: sqlite3.Connection, run_id: str) -> dict[str, str]:
+    """What the run archived: copy id to kept id. A copy may have been forgotten since."""
+
+    signed = f"{ARCHIVE_REASON}{run_id} "
+    return {
+        str(row["predecessor_id"]): str(row["successor_id"])
+        for row in conn.execute(
+            "SELECT predecessor_id, successor_id FROM memory_revisions WHERE substr(reason, 1, ?) = ?",
+            (len(signed), signed),
+        )
+    }
+
+
+def _run_tags(conn: sqlite3.Connection, run_id: str) -> dict[str, list[str]]:
+    """The tags that one run added and that are still there, by record."""
+
+    signed = _signature(run_id)
+    rows = conn.execute(
+        "SELECT DISTINCT memory_id FROM memory_annotations"
+        " WHERE json_extract(provenance_json, '$.correlation_id') = ?"
+        " AND json_extract(provenance_json, '$.source_app') = ?",
+        (signed["correlation_id"], signed["source_app"]),
+    ).fetchall()
+    found = {
+        memory_id: [tag for tag, run in handed_over_tags(conn, memory_id).items() if run == signed["correlation_id"]]
+        for memory_id in (str(row["memory_id"]) for row in rows)
+    }
+    return {memory_id: tags for memory_id, tags in found.items() if tags}
+
+
+def _run_merges(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """Records that the model wrote in this run."""
+
+    rows = conn.execute(
+        "SELECT id FROM memories WHERE source_app = ? AND correlation_id = ?", (SOURCE_APP, f"consolidate:{run_id}")
+    )
+    return [str(row["id"]) for row in rows]
 
 
 def _signature(run_id: str, source_app: str = SOURCE_APP) -> dict[str, str | None]:
@@ -232,98 +316,114 @@ def _parse_verdict(raw: str, members: tuple[MemoryRow, ...], *, advice_only: boo
     content = str(answer.get("content") or "").strip()
     if answer["answer"] == "merge" and not 0 < len(content) <= MAX_MERGED_CHARS:
         raise CommandProviderError(f"a merge needs a content of 1 to {MAX_MERGED_CHARS} characters")
+    record = parse_structured_content(content)
+    if record.values("supersedes") or managed_type(content) or record.first("record_type") in PROTECTED_TYPES:
+        raise CommandProviderError("a merge may not replace other records or be a decision or a numbered record")
     return Verdict(members, answer["answer"], keep, content, str(answer.get("reason") or "")[:280], advice_only)
 
 
 def _apply_verdicts(store: MemoryStore, run_id: str, verdicts: list[Verdict]) -> list[dict[str, Any]]:
+    """One transaction for each answer: a cluster is settled completely or not at all."""
+
     done: list[dict[str, Any]] = []
     for verdict in verdicts:
         if verdict.advice_only:
             continue
-        ids = [memory.id for memory in verdict.members]
-        if verdict.answer == "different":
-            for index, memory_id in enumerate(ids[:-1]):
-                tags = [f"{DISTINCT_TAG}{other}" for other in ids[index + 1 :]]
-                annotate_entry(store, memory_id, tags=tags, provenance=_signature(run_id), actor=ACTOR)
-            continue
-        keeper_id = verdict.keep
-        if verdict.answer == "merge":
-            confidence = "" if "confidence:" in verdict.content.lower() else "\nconfidence: candidate"
-            stored = store.store(
-                namespace=verdict.members[0].namespace,
-                content=f"{verdict.content}{confidence}",
-                title=verdict.members[0].title,
-                tags=["merged-by-model"],
-                actor=ACTOR,
-                source_app=SOURCE_APP,
-                correlation_id=f"consolidate:{run_id}",
-            )
-            keeper_id = str(stored["id"])
         with store._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # Skip a member that changed while the model was thinking.
-            copies = [memory_id for memory_id in ids if memory_id != keeper_id and read_current(conn, memory_id)]
-            if read_current(conn, keeper_id) is None:
+            try:
+                # Skip a member that changed while the model was thinking.
+                current = [memory for member in verdict.members if (memory := read_current(conn, member.id))]
+                if verdict.answer == "different":
+                    ids = [memory.id for memory in current]
+                    for index, memory_id in enumerate(ids[:-1]):
+                        _tag(store, conn, run_id, memory_id, [f"{DISTINCT_TAG}{other}" for other in ids[index + 1 :]])
+                    conn.commit()
+                    continue
+                keeper_id = verdict.keep
+                if verdict.answer == "merge":
+                    if len(current) < len(verdict.members):
+                        conn.rollback()  # The text was written from a record that no longer holds.
+                        continue
+                    keeper_id = _write_merge(store, conn, run_id, verdict)
+                copies = [memory for memory in current if memory.id != keeper_id]
+                if not copies or read_current(conn, keeper_id) is None:
+                    conn.rollback()
+                    continue
+                _archive(store, conn, run_id, keeper_id, [(copy, 3) for copy in copies])
+                conn.commit()
+            except BaseException:
                 conn.rollback()
-                continue
-            for copy_id in copies:
-                _link(store, conn, run_id, 3, copy_id, keeper_id)
-            conn.commit()
-        done.append({"answer": verdict.answer, "keeper": keeper_id, "archived": copies})
+                raise
+        done.append({"answer": verdict.answer, "keeper": keeper_id, "archived": [copy.id for copy in copies]})
     return done
 
 
+def _write_merge(store: MemoryStore, conn: sqlite3.Connection, run_id: str, verdict: Verdict) -> str:
+    """Write what the model merged, or find the record that already says it. The caller archives and commits."""
+
+    first = verdict.members[0]
+    confidence = "" if "confidence:" in verdict.content.lower() else "\nconfidence: candidate"
+    content = f"{verdict.content}{confidence}"
+    known = conn.execute(
+        "SELECT id FROM memories WHERE namespace = ? AND kind != 'signal' AND exact_content_hash = ?",
+        (first.namespace, exact_content_hash_for_content(content)),
+    ).fetchone()
+    if known is not None:
+        return str(known["id"])
+    memory_id = store._new_id()
+    insert_in_transaction(
+        conn,
+        memory_id=memory_id,
+        namespace=first.namespace,
+        content=content,
+        title=first.title,
+        tags=merge_tags(["merged-by-model"], title=first.title, content=content),
+        provenance={**_signature(run_id), "actor": ACTOR},
+        created_at=store._utc_now(),
+    )
+    return memory_id
+
+
 def undo(db_path: Path, run_id: str) -> dict[str, Any]:
-    """Bring back what one run archived, except a copy whose kept record has been replaced since."""
+    """Reverse what one run did, except where the kept record has been replaced since.
+
+    Runs can be undone in any order, also when a record was forgotten in between. A label that the kept record took
+    over comes off once no archived copy has it, whichever run put it there. One that it had before never comes off.
+    """
 
     open_database_read_only(db_path).close()
     store = MemoryStore(db_path)
     restored: list[str] = []
     skipped: list[dict[str, str]] = []
-    removed: list[str] = []
-    signed = f"{ARCHIVE_REASON}{run_id} "
     with store._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            links = {
-                str(row["predecessor_id"]): str(row["successor_id"])
-                for row in conn.execute(
-                    "SELECT predecessor_id, successor_id FROM memory_revisions WHERE substr(reason, 1, ?) = ?",
-                    (len(signed), signed),
-                )
-            }
+            links = _run_links(conn, run_id)
+            merges = _run_merges(conn, run_id)
+            tagged = _run_tags(conn, run_id)
+            # The tags that may have to come off, by record.
+            loose = {memory_id: set(tags) for memory_id, tags in tagged.items()}
             for copy_id, keeper_id in links.items():
                 final = keeper_id
-                while final in links:
-                    final = links[final]
-                if read_current(conn, final) is None:
-                    skipped.append({"id": copy_id, "kept": final, "reason": "the kept record was replaced or deleted"})
+                loose.setdefault(final, set()).update(_labels_given(conn, final))
+                while above := _archived_under(conn, final):
+                    final = above
+                    loose.setdefault(final, set()).update(_labels_given(conn, final))
+                if fetch_row_by_id(conn, copy_id) is None:
                     continue
-                restored.append(copy_id)
+                if fetch_row_by_id(conn, final) is not None and read_current(conn, final) is None:
+                    skipped.append({"id": copy_id, "kept": final, "reason": "the kept record was replaced"})
+                else:
+                    restored.append(copy_id)
             for copy_id in restored:
                 conn.execute(
                     "DELETE FROM memory_revisions WHERE predecessor_id = ? AND successor_id = ?",
                     (copy_id, links[copy_id]),
                 )
-                conn.execute(
-                    "INSERT INTO memory_annotations (memory_id, provenance_json, actor, created_at) VALUES (?, ?, ?, ?)",
-                    (
-                        copy_id,
-                        json.dumps(_signature(run_id, UNDO_SOURCE_APP), sort_keys=True),
-                        ACTOR,
-                        store._utc_now(),
-                    ),
-                )
-            for row in conn.execute(
-                "SELECT id FROM memories WHERE source_app = ? AND correlation_id = ?",
-                (SOURCE_APP, f"consolidate:{run_id}"),
-            ).fetchall():
-                merged_id = str(row["id"])
-                if merged_id in {links[copy_id] for copy_id in restored} and read_current(conn, merged_id):
-                    delete_entry_in_transaction(
-                        conn, root_id=merged_id, deleted_at=store._utc_now(), root_cause="consolidate_undo"
-                    )
-                    removed.append(merged_id)
+                _sign_undo(store, conn, run_id, copy_id, restored=True)
+            removed = _remove_merges(store, conn, run_id, [*merges, *(links[copy_id] for copy_id in restored)], loose)
+            untagged = _take_off(store, conn, run_id, loose)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -331,11 +431,112 @@ def undo(db_path: Path, run_id: str) -> dict[str, Any]:
     return {
         "schema": UNDO_SCHEMA,
         "run_id": run_id,
-        "found": bool(links),
+        "found": bool(restored or skipped or tagged or merges or untagged),
         "restored": restored,
         "skipped": skipped,
         "removed_merges": removed,
+        "removed_tags": [{"id": memory_id, "tags": tags} for memory_id, tags in untagged.items()],
     }
+
+
+def _archived_under(conn: sqlite3.Connection, memory_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT successor_id FROM memory_revisions WHERE predecessor_id = ? AND reason LIKE ?",
+        (memory_id, f"{ARCHIVE_REASON}%"),
+    ).fetchone()
+    return str(row["successor_id"]) if row is not None else None
+
+
+def _labels_given(conn: sqlite3.Connection, memory_id: str) -> set[str]:
+    """The labels that consolidation handed to a record from its copies."""
+
+    return {tag for tag in handed_over_tags(conn, memory_id) if not tag.startswith(DISTINCT_TAG)}
+
+
+def _labels_of(conn: sqlite3.Connection, memory_id: str) -> list[str]:
+    row = fetch_row_by_id(conn, memory_id)
+    return _labels(MemoryRow.from_sqlite(row)) if row is not None else []
+
+
+def _remove_merges(
+    store: MemoryStore, conn: sqlite3.Connection, run_id: str, candidates: list[str], loose: dict[str, set[str]]
+) -> list[str]:
+    """Delete a text that a model merged once its own run is undone and nothing is archived under it any more."""
+
+    removed = []
+    for memory_id in dict.fromkeys(candidates):
+        row = fetch_row_by_id(conn, memory_id)
+        if row is None or row["source_app"] != SOURCE_APP:
+            continue
+        above = _archived_under(conn, memory_id)
+        if above is None and read_current(conn, memory_id) is None:
+            continue  # Someone revised it, so it is part of the history of that record.
+        if row["correlation_id"] == _signature(run_id)["correlation_id"]:
+            _sign_undo(store, conn, run_id, memory_id)
+        elif not _is_undone(conn, memory_id, str(row["correlation_id"])):
+            continue
+        if conn.execute(
+            "SELECT 1 FROM memory_revisions JOIN memories ON id = predecessor_id WHERE successor_id = ? LIMIT 1",
+            (memory_id,),
+        ).fetchone():
+            continue
+        if above is not None:
+            loose.setdefault(above, set()).update(_labels_given(conn, above))
+        delete_entry_in_transaction(conn, root_id=memory_id, deleted_at=store._utc_now(), root_cause="consolidate_undo")
+        removed.append(memory_id)
+    return removed
+
+
+def _is_undone(conn: sqlite3.Connection, memory_id: str, correlation_id: str) -> bool:
+    return any(
+        note.get("source_app") == UNDO_SOURCE_APP and note["run"] == correlation_id
+        for note in notes_on(conn, memory_id)
+    )
+
+
+def _take_off(
+    store: MemoryStore, conn: sqlite3.Connection, run_id: str, loose: dict[str, set[str]]
+) -> dict[str, list[str]]:
+    """Take off the tags in ``loose`` that consolidation put there and that no archived copy needs."""
+
+    untagged: dict[str, list[str]] = {}
+    while loose:
+        memory_id, tags = loose.popitem()
+        row = fetch_row_by_id(conn, memory_id)
+        above = _archived_under(conn, memory_id)
+        if row is None or (above is None and read_current(conn, memory_id) is None):
+            continue
+        needed = {
+            tag
+            for copy in conn.execute(
+                "SELECT predecessor_id FROM memory_revisions WHERE successor_id = ? AND reason LIKE ?",
+                (memory_id, f"{ARCHIVE_REASON}%"),
+            ).fetchall()
+            for tag in _labels_of(conn, str(copy["predecessor_id"]))
+        }
+        memory = MemoryRow.from_sqlite(row)
+        off = (tags & handed_over_tags(conn, memory_id).keys()) - needed
+        gone = [tag for tag in memory.tags if tag in off]
+        if not gone:
+            continue
+        write_tags(conn, memory, [tag for tag in memory.tags if tag not in off])
+        _sign_undo(store, conn, run_id, memory_id, removed_tags=gone)
+        untagged.setdefault(memory_id, []).extend(gone)
+        if above is not None:
+            loose.setdefault(above, set()).update(gone)
+    return untagged
+
+
+def _sign_undo(store: MemoryStore, conn: sqlite3.Connection, run_id: str, memory_id: str, **what: Any) -> None:
+    conn.execute(
+        "INSERT INTO memory_annotations (memory_id, provenance_json, actor, created_at) VALUES (?, ?, ?, ?)",
+        (
+            memory_id,
+            json.dumps({**_signature(run_id, UNDO_SOURCE_APP), **what}, sort_keys=True),
+            ACTOR,
+            store._utc_now(),
+        ),
+    )
 
 
 def _report(
@@ -377,7 +578,7 @@ def _report(
         "funnel": funnel(survey),
         "layers": {
             "1": {
-                "copies": sum(fold.layer == 1 for fold in survey.folds),
+                "copies": sum(fold.layer == 1 and not fold.almost for fold in survey.folds),
                 "expired": len(survey.expired),
                 "replaced": survey.replaced,
                 "expired_signals": survey.finished_signals,
@@ -386,7 +587,7 @@ def _report(
             },
             "2": {
                 **survey.similarity,
-                "copies": sum(fold.layer == 2 for fold in survey.folds),
+                "copies": sum(fold.layer == 2 and not fold.almost for fold in survey.folds),
                 "may_disagree": len(survey.disagreements),
             },
             "3": {
@@ -410,6 +611,9 @@ def _report(
             {"copy": brief(fold.copy), "kept": brief(fold.keeper), "referenced_by": fold.held_by}
             for fold in survey.folds
             if fold.held_by
+        ],
+        "almost_the_same": [
+            {"copy": brief(fold.copy), "kept": brief(fold.keeper)} for fold in survey.folds if fold.almost
         ],
         "may_disagree": [[brief(memory) for memory in cluster] for cluster in survey.disagreements],
         "needs_a_look": [brief(memory) for memory in low],
@@ -458,6 +662,20 @@ def render_markdown(report: dict[str, Any], *, limit: int = 5) -> str:
         for cluster in report["may_disagree"][:limit]:
             lines.append("- " + " | ".join(f"{item['label']} (`{item['id']}`)" for item in cluster))
         lines.extend(_more(report["may_disagree"], limit))
+    if report["almost_the_same"]:
+        lines.extend(["", "## Almost the same", ""])
+        lines.extend(
+            [
+                "Case, punctuation or the form of a character differs, so both stay. "
+                "`revise` one if they mean the same, or tag it `distinct_from:<id>`.",
+                "",
+            ]
+        )
+        for pair in report["almost_the_same"][:limit]:
+            lines.append(
+                "- " + " | ".join(f"{pair[side]['label']} (`{pair[side]['id']}`)" for side in ("kept", "copy"))
+            )
+        lines.extend(_more(report["almost_the_same"], limit))
     if report["needs_a_look"]:
         lines.extend(["", "## Needs a look", ""])
         for item in report["needs_a_look"][:limit]:
@@ -531,6 +749,8 @@ def start_nightly(db_path: Path) -> threading.Thread:
                 run_nightly(db_path)
             except ServiceLockConflict:
                 pass  # Another server is doing it.
+            except PartlyApplied as exc:
+                print(f"agent-memory-bridge: nightly upkeep {exc}", file=sys.stderr)
             except Exception as exc:  # A report must never take the server down.
                 print(f"agent-memory-bridge: nightly upkeep failed ({type(exc).__name__})", file=sys.stderr)
             time.sleep(CHECK_SECONDS)
@@ -585,7 +805,7 @@ def add_consolidate_parser(subparsers: Any) -> None:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--dry-run", action="store_true", help="Report only. This is the default.")
     action.add_argument("--apply", action="store_true", help="Archive copies. Nothing is deleted.")
-    action.add_argument("--undo", metavar="RUN_ID", help="Bring back what one run archived.")
+    action.add_argument("--undo", metavar="RUN_ID", help="Reverse what one run did.")
     parser.add_argument(
         "--layer",
         type=int,
@@ -608,10 +828,12 @@ def run_consolidate(args: argparse.Namespace) -> int:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             elif result["found"]:
                 print(f"Brought back {len(result['restored'])} archived by {args.undo}.")
+                for item in result["removed_tags"]:
+                    print(f"Took off {item['id']}: {', '.join(item['tags'])}")
                 for item in result["skipped"]:
                     print(f"Left archived: {item['id']} ({item['reason']}: {item['kept']})")
             else:
-                print(f"No run {args.undo} in this store.", file=sys.stderr)
+                print(f"Nothing to undo for run {args.undo} in this store.", file=sys.stderr)
             return 0 if result["found"] else 1
         if args.similarity is not None and not 0 < args.similarity <= 1:
             raise ValueError("--similarity must be above 0 and at most 1")
